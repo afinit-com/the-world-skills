@@ -234,10 +234,13 @@ class ScheduleTrigger:
 
 @dataclass
 class StatusPhrases:
-    """Customizable text for status banners and stall-escalation reactions.
+    """Customizable text for status banners, stall-escalation reactions and the tool
+    trail (the live "working" line and the end-of-turn audit).
 
     Defaults are neutral Korean. Override per Persona to match the world selected for
-    a harness; otherwise Harness.status_phrases is used.
+    a harness; otherwise Harness.status_phrases is used. A field left at its default
+    keeps today's text, so a harness can translate the banners and leave the trail, or
+    the other way round.
     """
 
     queued: str = "요청을 확인하는 중..."
@@ -246,8 +249,47 @@ class StatusPhrases:
     stall_soft: str = "아직 작업 중이에요..."           # auto-upgrades at 10s
     stall_hard: str = "생각보다 오래 걸리고 있어요..."  # auto-upgrades at 30s
 
+    # The live trail line; {n} = this call's number in the turn. The tool name and an
+    # input preview follow it.
+    working: str = "⚙️ 작업 중 (#{n})"
+    # The audit's head line after its icon; {n} = how many calls the turn made.
+    # `tools_used_one` is used when n is 1, so a language can make it singular.
+    tools_used: str = "툴 {n}회 사용"
+    tools_used_one: str = "툴 {n}회 사용"
+    ended_failed: str = " (실패로 종료)"
+    slowest: str = "가장 오래 걸린 호출"
+    error: str = "오류"
+    continued: str = "(계속)"
+    # A turn that only loaded a skill; {tool} = the skill tool's name.
+    skill_only: str = ("ℹ️ 이 턴은 스킬 문서만 불러왔고(`{tool}`) 다른 툴은 실행하지 않았습니다. "
+                       "스킬을 읽은 것이지 실행한 것은 아닙니다.")
+    # Durations: {s} = seconds, {m} = whole minutes.
+    seconds_tenths: str = "{s:.1f}초"   # under 10s
+    seconds: str = "{s:.0f}초"          # under a minute
+    minutes: str = "{m}분"
+    minutes_seconds: str = "{m}분 {s}초"
+
     def tool_text(self, tool_name: str) -> str:
         return self.tool.format(tool=tool_name)
+
+    def working_text(self, n: int) -> str:
+        return self.working.format(n=n)
+
+    def tools_used_text(self, n: int) -> str:
+        return (self.tools_used_one if n == 1 else self.tools_used).format(n=n)
+
+    def skill_only_text(self, tool: str) -> str:
+        return self.skill_only.format(tool=tool)
+
+    def duration_text(self, seconds: float) -> str:
+        if seconds < 10:
+            return self.seconds_tenths.format(s=seconds)
+        if seconds < 60:
+            return self.seconds.format(s=seconds)
+        minutes, rest = divmod(int(seconds), 60)
+        if rest:
+            return self.minutes_seconds.format(m=minutes, s=rest)
+        return self.minutes.format(m=minutes)
 
 
 @dataclass

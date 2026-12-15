@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, patch
 from world.process import spawn
 from world.runners.base import reports_tool_done
 from world.slack import ui
-from world.types import Agent, PollTrigger, RunResult
+from world.types import Agent, PollTrigger, RunResult, StatusPhrases
 
 HAVE_SDK = importlib.util.find_spec("claude_agent_sdk") is not None
 
@@ -47,7 +47,7 @@ class Listener:
         return first + rest
 
 
-PHRASES = SimpleNamespace(stall_soft="soft", stall_hard="hard", tool_text=lambda name: name)
+PHRASES = StatusPhrases(stall_soft="soft", stall_hard="hard", tool="{tool}")
 
 
 def _trail(listener: Listener, *, timed: bool) -> ui.ToolTrail:
@@ -274,6 +274,90 @@ class OverflowTests(unittest.TestCase):
         self.assertEqual("42초", ui.format_duration(42.4))
         self.assertEqual("2분", ui.format_duration(120))
         self.assertEqual("8분 18초", ui.format_duration(498.7))
+
+
+ENGLISH = StatusPhrases(
+    stall_soft="soft", stall_hard="hard", tool="{tool}",
+    working="⚙️ Working (#{n})",
+    tools_used="Used {n} tools", tools_used_one="Used {n} tool",
+    ended_failed=" (ended with a failure)", slowest="slowest call", error="error",
+    continued="(continued)",
+    skill_only="ℹ️ This turn only loaded a skill (`{tool}`) and ran nothing else.",
+    seconds_tenths="{s:.1f}s", seconds="{s:.0f}s", minutes="{m}m", minutes_seconds="{m}m {s}s",
+)
+
+
+class TrailPhraseTests(unittest.IsolatedAsyncioTestCase):
+    """Every fixed piece of the trail comes from StatusPhrases, so a harness whose
+    channel is not Korean can show the whole trail in its own language."""
+
+    async def asyncSetUp(self) -> None:
+        self.clock = _Clock()
+        patcher = patch.object(ui, "time", SimpleNamespace(monotonic=self.clock))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.listener = Listener()
+
+    def _english(self, *, timed: bool = True) -> ui.ToolTrail:
+        return ui.ToolTrail(self.listener, "main", "T", "M", ENGLISH, timed=timed)
+
+    async def test_the_live_line_uses_the_working_phrase(self) -> None:
+        trail = self._english()
+        await trail.tool("mcp__world__search", {"q": "open"})
+        line = self.listener.web.chat_postMessage.await_args_list[0].kwargs["text"]
+        self.assertEqual("⚙️ Working (#1) — `search` `open`", line)
+
+    async def test_the_audit_head_marks_and_durations_use_the_phrases(self) -> None:
+        trail = self._english()
+        await trail.tool("search", {})
+        self.clock.now += 1.25
+        await trail.tool_done(0)
+        await trail.tool("deploy", {})
+        self.clock.now += 185
+        await trail.tool_done(1, ok=False)
+        await trail.finish(False)
+        [audit] = self.listener.posted()
+        self.assertEqual(
+            "⚠️ Used 2 tools (ended with a failure) · slowest call 2. `deploy` 3m 5s:",
+            audit.splitlines()[0])
+        self.assertIn("1. `search` · 1.2s", audit)
+        self.assertIn("2. `deploy` · 3m 5s · error", audit)
+        self.assertNotRegex(audit, "[가-힣]")
+
+    async def test_one_call_takes_the_singular_head(self) -> None:
+        trail = self._english()
+        await trail.tool("search", {})
+        await trail.finish(True)
+        self.assertEqual("🛠 Used 1 tool:", self.listener.posted()[0].splitlines()[0])
+
+    async def test_a_skill_only_turn_ends_with_the_phrase(self) -> None:
+        trail = self._english(timed=False)
+        await trail.tool("Skill", {"skill": "weekly-report"})
+        await trail.finish(True)
+        self.assertEqual("ℹ️ This turn only loaded a skill (`Skill`) and ran nothing else.",
+                         self.listener.posted()[-1].splitlines()[-1])
+
+    def test_a_split_call_marks_its_continuation_with_the_phrase(self) -> None:
+        msgs = ui.audit_messages("head:", [("write_note", {"content": "x" * 400})],
+                                 limit=120, phrases=ENGLISH)
+        self.assertTrue(any("`write_note` (continued)" in m for m in msgs))
+        self.assertTrue(all(len(m) <= 120 for m in msgs))
+
+    def test_durations(self) -> None:
+        self.assertEqual("0.4s", ui.format_duration(0.42, ENGLISH))
+        self.assertEqual("42s", ui.format_duration(42.4, ENGLISH))
+        self.assertEqual("2m", ui.format_duration(120, ENGLISH))
+        self.assertEqual("8m 18s", ui.format_duration(498.7, ENGLISH))
+
+    def test_the_defaults_are_the_text_the_trail_always_had(self) -> None:
+        d = StatusPhrases()
+        self.assertEqual("⚙️ 작업 중 (#3)", d.working_text(3))
+        self.assertEqual("툴 1회 사용", d.tools_used_text(1))
+        self.assertEqual("툴 4회 사용", d.tools_used_text(4))
+        self.assertEqual("8분 18초", d.duration_text(498.7))
+        self.assertEqual(
+            "ℹ️ 이 턴은 스킬 문서만 불러왔고(`Skill`) 다른 툴은 실행하지 않았습니다. "
+            "스킬을 읽은 것이지 실행한 것은 아닙니다.", ui.skill_only_note([("Skill", {})]))
 
 
 class RunnerContractTests(unittest.IsolatedAsyncioTestCase):

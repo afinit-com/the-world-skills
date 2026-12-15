@@ -17,11 +17,13 @@ import json
 import time
 from typing import TYPE_CHECKING
 
+from ..types import StatusPhrases
 from .post import slack_call, thread_channel
 
 if TYPE_CHECKING:
     from .listener import SlackListener
-    from ..types import StatusPhrases
+
+_DEFAULT_PHRASES = StatusPhrases()
 
 # Reactions on the triggering message.
 EMOJI_QUEUED = "eyes"            # 👀 received
@@ -62,19 +64,15 @@ def _tool_args(tool_input: dict) -> str:
     return text.replace("```", "`\u200b``")
 
 
-def format_duration(seconds: float) -> str:
-    if seconds < 10:
-        return f"{seconds:.1f}초"
-    if seconds < 60:
-        return f"{seconds:.0f}초"
-    minutes, rest = divmod(int(seconds), 60)
-    return f"{minutes}분 {rest}초" if rest else f"{minutes}분"
+def format_duration(seconds: float, phrases: StatusPhrases | None = None) -> str:
+    return (phrases or _DEFAULT_PHRASES).duration_text(seconds)
 
 
 SKILL_TOOL = "Skill"  # loads a plugin skill's instructions; the name the CLI gives it
 
 
-def skill_only_note(calls: list[tuple[str, dict]]) -> str:
+def skill_only_note(calls: list[tuple[str, dict]],
+                    phrases: StatusPhrases | None = None) -> str:
     """One line for a turn that loaded a skill and called nothing else.
 
     Loading a skill returns its instructions. It runs nothing, and a mention turn has
@@ -89,13 +87,13 @@ def skill_only_note(calls: list[tuple[str, dict]]) -> str:
     names = {label for label, _input in calls}
     if names != {SKILL_TOOL}:
         return ""
-    return (f"ℹ️ 이 턴은 스킬 문서만 불러왔고(`{SKILL_TOOL}`) 다른 툴은 실행하지 않았습니다. "
-            "스킬을 읽은 것이지 실행한 것은 아닙니다.")
+    return (phrases or _DEFAULT_PHRASES).skill_only_text(SKILL_TOOL)
 
 
 def audit_messages(head: str, calls: list[tuple[str, dict]],
                    limit: int = TRAIL_TEXT_LIMIT, *,
-                   marks: list[str] | None = None, note: str = "") -> list[str]:
+                   marks: list[str] | None = None, note: str = "",
+                   phrases: StatusPhrases | None = None) -> list[str]:
     """The end-of-turn audit as Slack messages, each at most `limit` chars: every tool
     call in order with its FULL arguments, so a reviewer can read from the thread what
     the agent actually did. Nothing is dropped. Calls are packed into as few messages as
@@ -105,6 +103,7 @@ def audit_messages(head: str, calls: list[tuple[str, dict]],
     `marks[i]` is appended to call i's title (its duration, a failure flag). `note` is
     one closing line after the last call, kept whole and moved to a message of its own
     when it does not fit."""
+    continued = " " + (phrases or _DEFAULT_PHRASES).continued
     messages: list[str] = []
     current = head
     for i, (label, tool_input) in enumerate(calls, 1):
@@ -120,10 +119,10 @@ def audit_messages(head: str, calls: list[tuple[str, dict]],
             continue
         # Too long for any one message: split the arguments themselves.
         messages.append(current)
-        room = limit - len(title) - len(" (계속)") - 8  # newline + two fences
+        room = limit - len(title) - len(continued) - 8  # newline + two fences
         for n, start in enumerate(range(0, len(body), room)):
             piece = body[start:start + room]
-            messages.append(f"{title}{' (계속)' if n else ''}\n```{piece}```")
+            messages.append(f"{title}{continued if n else ''}\n```{piece}```")
         current = messages.pop()
     if note:
         if len(current) + 1 + len(note) <= limit:
@@ -161,7 +160,7 @@ class ToolTrail:
         identity: str,
         thread_ts: str,
         msg_ts: str,
-        phrases: "StatusPhrases",
+        phrases: StatusPhrases,
         *,
         timed: bool = False,
     ) -> None:
@@ -250,7 +249,8 @@ class ToolTrail:
         self._started.append(time.monotonic())
         if self.timed:
             self._in_flight.add(len(self.calls) - 1)
-        line = f"⚙️ 작업 중 (#{self.count}) — `{label}`" + (f" `{preview}`" if preview else "")
+        line = (f"{self.phrases.working_text(self.count)} — `{label}`"
+                + (f" `{preview}`" if preview else ""))
         await self._reset_stall()
         await self.listener._set_thread_status(
             self.thread_ts, self.phrases.tool_text(label), identity=self.identity,
@@ -288,19 +288,21 @@ class ToolTrail:
             self._arm_stall_timers()
 
     def _head(self, ok: bool) -> str:
-        icon, outcome = ("🛠", "") if ok else ("⚠️", " (실패로 종료)")
-        head = f"{icon} 툴 {self.count}회 사용{outcome}"
+        p = self.phrases
+        icon, outcome = ("🛠", "") if ok else ("⚠️", p.ended_failed)
+        head = f"{icon} {p.tools_used_text(self.count)}{outcome}"
         timed = [(d, i) for i, d in enumerate(self.durations) if d is not None]
         if len(timed) > 1:
             # With one call there is nothing to compare; its own line has the time.
             longest, at = max(timed)
-            head += f" · 가장 오래 걸린 호출 {at + 1}. `{self.calls[at][0]}` {format_duration(longest)}"
+            head += (f" · {p.slowest} {at + 1}. `{self.calls[at][0]}` "
+                     f"{format_duration(longest, p)}")
         return head + ":"
 
     def _marks(self) -> list[str]:
         return [
-            (f" · {format_duration(took)}" if took is not None else "")
-            + (" · 오류" if failed else "")
+            (f" · {format_duration(took, self.phrases)}" if took is not None else "")
+            + (f" · {self.phrases.error}" if failed else "")
             for took, failed in zip(self.durations, self.failed)
         ]
 
@@ -313,7 +315,8 @@ class ToolTrail:
         # The final message becomes the in-thread audit — which tools ran, in order,
         # with their full arguments. Outputs never leave the agent process.
         first, *rest = audit_messages(
-            self._head(ok), self.calls, marks=self._marks(), note=skill_only_note(self.calls),
+            self._head(ok), self.calls, marks=self._marks(),
+            note=skill_only_note(self.calls, self.phrases), phrases=self.phrases,
         )
         web = self.listener._web_for(self.identity)
         channel = thread_channel(self.listener, self.thread_ts)
