@@ -568,13 +568,14 @@ class TeammateMentionTests(unittest.IsolatedAsyncioTestCase):
 class FakeHandoffListener(MentionMixin):
     """Just enough listener for the handoff queue, drain and restart resume."""
 
-    def __init__(self, threads=None):
-        from world.types import ApprovalPhrases
+    def __init__(self, threads=None, slack=None):
+        from world.types import ApprovalPhrases, SlackConfig
 
         self.harness = SimpleNamespace(
             main_persona=SimpleNamespace(key="guide", display="Guide"),
             approval_phrases=ApprovalPhrases(),
             approval_phrases_for=lambda _language="": ApprovalPhrases(),
+            slack=slack or SlackConfig(),
         )
         self.identities = {"guide": {"display": "Guide"}, "lumen": {"display": "Lumen"}}
         self.state = {"threads": threads or {}}

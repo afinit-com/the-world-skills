@@ -141,6 +141,8 @@ class SlackListener(PostingMixin, ApprovalMixin, MentionMixin):
         await self._join_home_channel()
         for guest in self.harness.slack.guest_channels:
             await self._join_channel(guest)
+        for problem in self.harness.slack.trail_detail_problems():
+            self.harness.log(f"slack: {problem}")
         for key, ident in self.identities.items():
             if key == main_key:
                 continue
