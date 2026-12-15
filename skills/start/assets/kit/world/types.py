@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import calendar
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path, PureWindowsPath
@@ -290,6 +291,48 @@ class StatusPhrases:
         if rest:
             return self.minutes_seconds.format(m=minutes, s=rest)
         return self.minutes.format(m=minutes)
+
+
+ENGLISH_STATUS_PHRASES = StatusPhrases(
+    queued="Checking the request...",
+    thinking="Thinking...",
+    tool="Running {tool}...",
+    stall_soft="Still working...",
+    stall_hard="Taking longer than expected...",
+    working="⚙️ Working (#{n})",
+    tools_used="Used {n} tools",
+    tools_used_one="Used {n} tool",
+    ended_failed=" (ended with a failure)",
+    slowest="slowest call",
+    error="error",
+    continued="(continued)",
+    skill_only=("ℹ️ This turn only loaded a skill (`{tool}`) and ran no other tool. "
+                "Reading a skill is not running it."),
+    seconds_tenths="{s:.1f}s",
+    seconds="{s:.0f}s",
+    minutes="{m}m",
+    minutes_seconds="{m}m {s}s",
+)
+"""A ready English set, so a harness need not retype one. The Korean set is
+StatusPhrases() itself."""
+
+_HANGUL = re.compile("[\u1100-\u11ff\u3130-\u318f\uac00-\ud7a3]")
+_SLACK_TOKEN = re.compile(r"<[^>]*>")
+
+
+def message_language(text: str) -> str:
+    """"ko" when the message has any Hangul, "en" when it has other words, "" when it
+    has nothing to go on (empty, or only mentions, links and emoji codes).
+
+    Deterministic on purpose: the progress text is written by harness code before the
+    model says anything, so it cannot ask the model. A mixed message counts as Korean,
+    since a Korean speaker writes English names and terms far more often than the
+    reverse."""
+    text = _SLACK_TOKEN.sub(" ", text or "")
+    text = re.sub(r":[a-z0-9_+\-]+:", " ", text)
+    if _HANGUL.search(text):
+        return "ko"
+    return "en" if re.search(r"[^\W\d_]", text) else ""
 
 
 @dataclass

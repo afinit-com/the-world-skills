@@ -197,7 +197,7 @@ class DriverHopBudgetTests(unittest.IsolatedAsyncioTestCase):
         obj.harness = SimpleNamespace(
             main_persona=main, personas={"main": main}, slack=_config(),
             approval_phrases=ApprovalPhrases(), mention_tools=[], pre_approved_tools=[],
-            status_phrases_for=lambda _identity: StatusPhrases(),
+            status_phrases_for=lambda _identity, _text="": StatusPhrases(),
             world_text=lambda: "WORLD", log=lambda _t: None)
         obj.state = {"threads": {}, "pending_approvals": []}
         obj._seen_msg_ts = {}

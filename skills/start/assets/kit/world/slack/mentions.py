@@ -773,7 +773,9 @@ class MentionMixin:
         if bot_hop:
             meta["bot_hops"] = meta.get("bot_hops", 0) + 1
         self.save_state()
-        phrases = self.harness.status_phrases_for(identity)
+        # The text the person wrote picks the progress text's language, when the
+        # harness opted in to per-language sets.
+        phrases = self.harness.status_phrases_for(identity, text)
         await self._react(msg_ts, add=EMOJI_QUEUED, identity=identity)  # 👀 queued
         await self._set_thread_status(thread_ts, phrases.queued, identity=identity)
 
