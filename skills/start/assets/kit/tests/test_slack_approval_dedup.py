@@ -15,6 +15,7 @@ class ApprovalDedupTests(unittest.IsolatedAsyncioTestCase):
         obj.identities = {'main': {'display': 'Keeper'}}
         obj.harness = SimpleNamespace(
             main_persona=SimpleNamespace(key='main'), approval_phrases=ApprovalPhrases(),
+            approval_phrases_for=lambda _language="": ApprovalPhrases(),
             slack=SimpleNamespace(channel='C1', addressee='U1'))
         obj.state = {}
         obj.save_state = lambda: None

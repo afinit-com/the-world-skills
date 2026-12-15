@@ -269,6 +269,11 @@ class StatusPhrases:
     seconds: str = "{s:.0f}초"          # under a minute
     minutes: str = "{m}분"
     minutes_seconds: str = "{m}분 {s}초"
+    # Notices a mention turn posts about itself. {status} = the run's status.
+    turn_failed: str = "⚠️ 응답 중 문제가 발생했습니다 ({status}): "
+    relay_failed: str = "⚠️ 릴레이 응답 중 문제가 발생했습니다 ({status}): "
+    relay_header: str = "🔗 다른 채널에서 멘션됨"
+    relay_original: str = "원본 보기"
 
     def tool_text(self, tool_name: str) -> str:
         return self.tool.format(tool=tool_name)
@@ -312,6 +317,10 @@ ENGLISH_STATUS_PHRASES = StatusPhrases(
     seconds="{s:.0f}s",
     minutes="{m}m",
     minutes_seconds="{m}m {s}s",
+    turn_failed="⚠️ Something went wrong while answering ({status}): ",
+    relay_failed="⚠️ Something went wrong while answering the relay ({status}): ",
+    relay_header="🔗 Mentioned in another channel",
+    relay_original="see the original",
 )
 """A ready English set, so a harness need not retype one. The Korean set is
 StatusPhrases() itself."""
@@ -343,7 +352,11 @@ class ApprovalPhrases:
     and wrong for one whose audience is not — a bot that answers an English question
     in English and then hands back a `✅ 승인` button is speaking two languages in one
     thread. Defaults are the original Korean, so every existing harness is unchanged;
-    override per harness via Harness(approval_phrases=...).
+    override per harness via Harness(approval_phrases=...), or give one set per
+    language with Harness(approval_phrases_by_language=...): the set is then the one
+    for the language of the turn that raised the request, kept with the pending
+    request so the card, the decision reply and the resume all match.
+    ENGLISH_APPROVAL_PHRASES is a ready English set.
 
     `resume_approved` / `resume_rejected` are NOT display copy — they are fed back into
     the model as the message that resumes a blocked turn, so they carry the same
@@ -406,7 +419,92 @@ class ApprovalPhrases:
     # asked for is not, because the person may have moved on.
     handoff_resumed: str = "🔁 재시작 후 이어서 진행합니다 — {to_name}에게 넘긴 일을 다시 시작합니다."
     turn_interrupted: str = "⚠️ 작업 중에 하네스가 재시작돼서 중단됐어요. 다시 할까요? 원하시면 다시 말씀해 주세요."
+    # A click on a card whose request is already decided or gone; only the clicker sees it.
+    approval_stale: str = "이 승인 요청은 이미 처리됐거나 더는 유효하지 않습니다."
+    # The decision went through but the ledger could not be written.
+    ledger_gap: str = (
+        "⚠️ 결정은 반영됐지만 감사 기록(ledger.jsonl)에 남기지 못했습니다 — "
+        "이 하네스의 Slack 리스너가 연결된 것으로 표시되어 있지 않습니다. "
+        "감사 기록에 구멍이 생겼으니 하네스 배선을 확인해 주세요."
+    )
+    # The same request asked again while its card is still open; {link} = the card.
+    pending_pointer: str = "대기 중인 승인 요청: <{link}|기존 승인 카드>"
+    # The prose after a relayed decision's marker. Only the marker is parsed, so this
+    # is copy; the marker itself stays protocol (see the class docstring).
+    relay_approved_body: str = "요청한 작업을 진행해도 됩니다."
+    relay_rejected_body: str = "요청한 작업은 진행하지 마세요. 대안이 있으면 제안만 하세요."
+    # {who} in `escalated`.
+    escalated_by: str = "<@{who}>님의 요청"
+    escalated_anon: str = "요청"
+    # Discord: a click on a button this harness did not post.
+    button_not_ours: str = "이 버튼은 이 하네스가 처리하지 않습니다."
+    # The card's file line (approval_scope.describe): {n} files, {shown} = their names.
+    scope_files: str = "대상 {n}개 파일: {shown}"
+    more_files: str = " 외 {n}개"
 
+
+
+ENGLISH_APPROVAL_PHRASES = ApprovalPhrases(
+    request_fallback="🔐 {mention}Approval request ({name}): {summary}",
+    request_block="🔐 *Approval request* — {name}\n{mention}{summary}",
+    approve_button="✅ Approve",
+    reject_button="❌ Reject",
+    nothing_pending=(
+        "⚠️ This thread has no request waiting for approval, so nothing was opened. "
+        "Decide in the thread that has the approval buttons."
+    ),
+    approved_msg="✅ Approved — <@{who}> (message){note}{tail}",
+    rejected_msg="❌ Rejected — <@{who}> (message){tail}",
+    approved_tail=" · {n} more waiting in this thread",
+    rejected_tail=" · {n} waiting request(s) cancelled",
+    resolved_approved="✅ Approved — <@{who}>",
+    resolved_rejected="❌ Rejected — <@{who}>",
+    not_approver="<@{who}> only the approvers ({valid}) can press this button.",
+    more_approvers=" and {n} more",
+    approver_count="{n} registered",
+    no_approver=(
+        "⚠️ No approver is configured, so this button was not handled. Add `{env}` "
+        "to env/harness.env and restart the harness."
+    ),
+    resume_approved="Approved — carry on with the work that was just approved.",
+    resume_rejected="Rejected — do not do that work. If there is an alternative, only propose it.",
+    hop_limit="🛑 The bots have passed this back and forth {n} times, so it stops here until {who} replies.",
+    hop_limit_human="a person",
+    hop_request=(
+        "🛑 The bots have passed this back and forth {n} times and stopped. {mention}"
+        "May {from_name} hand it on to {to_name}?\n> {summary}"
+    ),
+    hop_allow_button="▶️ Allow the handoff",
+    hop_stop_button="🛑 Stop here",
+    hop_allowed="▶️ Allowed — <@{who}> · {to_name} takes it from here",
+    hop_stopped="🛑 Stopped — <@{who}>",
+    escalated=(
+        "This harness answers through {interface}, so {who} is passed on as it is. "
+        "{interface} will reply."
+    ),
+    hop_stale="⚠️ This handoff request has expired: a person spoke in the thread since.",
+    handoff_resumed="🔁 Picking up after a restart — restarting the work handed to {to_name}.",
+    turn_interrupted=(
+        "⚠️ The harness restarted while this was running, so it stopped. "
+        "Say so if you want it done again."
+    ),
+    approval_stale="This approval request has already been decided or is no longer valid.",
+    ledger_gap=(
+        "⚠️ The decision took effect but could not be written to the audit ledger "
+        "(ledger.jsonl): this harness's Slack listener is not marked as connected. "
+        "The audit record has a gap, so check the harness wiring."
+    ),
+    pending_pointer="Waiting for approval: <{link}|the existing approval card>",
+    relay_approved_body="You may go ahead with the requested work.",
+    relay_rejected_body="Do not do the requested work. If there is an alternative, only propose it.",
+    escalated_by="<@{who}>'s request",
+    escalated_anon="the request",
+    button_not_ours="This harness does not handle this button.",
+    scope_files="{n} file(s) covered: {shown}",
+    more_files=" and {n} more",
+)
+"""A ready English set, so a harness need not retype one. The Korean set is
+ApprovalPhrases() itself."""
 
 # Rides along with every non-empty Persona.voice. A voice is tone only: a cheap model
 # told to "be casual" will round a number or soften an approval ask to stay in character,

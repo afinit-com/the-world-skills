@@ -79,16 +79,23 @@ def sign_decision(thread_ts: str, decision: str, msg_ts: str) -> str | None:
     return hmac.new(key, payload, hashlib.sha256).hexdigest()[:32]
 
 
-def relay_decision(approved: bool, thread_ts: str = "", msg_ts: str = "") -> str:
+def relay_decision(
+    approved: bool, thread_ts: str = "", msg_ts: str = "", *, body: str | None = None,
+) -> str:
     """The message a harness posts into the thread a decision belongs to.
 
     `thread_ts` is where the decision lands (the ORIGIN thread for a cross-harness
     relay); `msg_ts` is the button message being answered. Both are bound into the
     signature, so a receiving harness can tell a relayed human decision from a
-    model-authored sentence that merely looks like one."""
+    model-authored sentence that merely looks like one.
+
+    `body` replaces the prose after the marker (ApprovalPhrases.relay_*_body). It is
+    not signed and not parsed, so it can follow the requester's language; the marker
+    cannot."""
     kind = RELAY_APPROVED if approved else RELAY_DENIED
-    body = ("요청한 작업을 진행해도 됩니다." if approved else
-            "요청한 작업은 진행하지 마세요. 대안이 있으면 제안만 하세요.")
+    if body is None:
+        body = ("요청한 작업을 진행해도 됩니다." if approved else
+                "요청한 작업은 진행하지 마세요. 대안이 있으면 제안만 하세요.")
     sig = sign_decision(thread_ts, "approve" if approved else "deny", msg_ts)
     marker = f"[{kind}:v1:{msg_ts}:{sig}]" if sig else f"[{kind}]"
     return f"{marker} {body}"

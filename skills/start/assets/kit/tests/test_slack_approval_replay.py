@@ -32,6 +32,7 @@ class FakeListener(ApprovalMixin):
         }
         self.harness = SimpleNamespace(
             approval_phrases=ApprovalPhrases(),
+            approval_phrases_for=lambda _language="": ApprovalPhrases(),
             ledger_path=root / "ledger.jsonl",
             log=lambda _text: None,
             slack=SimpleNamespace(
@@ -61,7 +62,7 @@ class FakeListener(ApprovalMixin):
     async def _record_decision(self, thread_ts, entry):
         self.decisions.append(entry)
 
-    async def _handle_mention(self, thread_ts, text, event, identity, *, note=""):
+    async def _handle_mention(self, thread_ts, text, event, identity, *, note="", language=None):
         self.resumed.append(identity)
 
 

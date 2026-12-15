@@ -106,6 +106,7 @@ class FakeApprovalGateway(ApprovalMixin):
         }
         self.harness = SimpleNamespace(
             approval_phrases=ApprovalPhrases(),
+            approval_phrases_for=lambda _language="": ApprovalPhrases(),
             ledger_path=root / "ledger.jsonl",
             log=lambda _text: None,
         )
@@ -122,7 +123,7 @@ class FakeApprovalGateway(ApprovalMixin):
     async def _record_decision(self, thread_ts, entry):
         self.decision = (thread_ts, entry)
 
-    async def _handle_mention(self, thread_ts, text, event, identity):
+    async def _handle_mention(self, thread_ts, text, event, identity, *, language=None):
         self.resumed.append(identity)
 
 
@@ -155,6 +156,7 @@ class FakeHopGateway(ApprovalMixin):
         }
         self.harness = SimpleNamespace(
             approval_phrases=ApprovalPhrases(),
+            approval_phrases_for=lambda _language="": ApprovalPhrases(),
             ledger_path=root / "ledger.jsonl",
             log=lambda _text: None,
             slack=SimpleNamespace(
@@ -181,7 +183,7 @@ class FakeHopGateway(ApprovalMixin):
     async def _record_decision(self, thread_ts, entry):
         self.decisions.append(entry)
 
-    async def _handle_mention(self, thread_ts, text, event, identity, *, note=""):
+    async def _handle_mention(self, thread_ts, text, event, identity, *, note="", language=None):
         self.dispatched.append((identity, text, event))
         self.notes.append(note)
 
@@ -324,6 +326,7 @@ class FakeHopDispatcher:
         self.state = {"threads": {"t": meta}}
         self.harness = SimpleNamespace(
             approval_phrases=ApprovalPhrases(),
+            approval_phrases_for=lambda _language="": ApprovalPhrases(),
             slack=SimpleNamespace(addressee=addressee),
         )
         self.asked = []
@@ -340,7 +343,7 @@ class FakeHopDispatcher:
     async def post(self, text, **kwargs):
         self.posts.append(text)
 
-    async def _handle_mention(self, thread_ts, text, event, identity, *, note=""):
+    async def _handle_mention(self, thread_ts, text, event, identity, *, note="", language=None):
         self.dispatched.append(identity)
         self.notes.append(note)
 
@@ -438,7 +441,7 @@ class ForgedPersonaFake:
     def _mark_handled(self, ts):
         pass
 
-    async def _handle_mention(self, thread_ts, text, event, identity, *, note=""):
+    async def _handle_mention(self, thread_ts, text, event, identity, *, note="", language=None):
         self.dispatched.append(identity)
 
 

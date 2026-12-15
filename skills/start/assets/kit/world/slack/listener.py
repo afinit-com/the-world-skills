@@ -74,7 +74,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 from .approvals import ApprovalMixin
 from .as_human import normalize_message
 from .mentions import MentionMixin
-from .post import PostingMixin, remember_channel
+from .post import PostingMixin, remember_channel, thread_approval_phrases
 from .rules import (  # noqa: F401 — APPROVAL_MARKER re-exported
     APPROVAL_MARKER,
     LAST_HOP_NOTE,
@@ -287,7 +287,7 @@ class SlackListener(PostingMixin, ApprovalMixin, MentionMixin):
                 meta["hop_limit_notified"] = True
                 self._mark_handled(msg_ts)
                 self.save_state()
-                ph = self.harness.approval_phrases
+                ph = thread_approval_phrases(self, thread_ts)
                 addressee = self.harness.slack.addressee
                 await self.post(
                     ph.hop_limit.format(
@@ -432,7 +432,7 @@ class SlackListener(PostingMixin, ApprovalMixin, MentionMixin):
         if hops >= MAX_BOT_HOPS:
             if not meta.get("hop_limit_notified"):
                 meta["hop_limit_notified"] = True
-                ph = self.harness.approval_phrases
+                ph = thread_approval_phrases(self, thread_ts)
                 if self.harness.slack.addressee:
                     # Park the handoff and ask. The bot that tried to pass the work has
                     # already finished its turn believing it did — see post_hop_buttons.

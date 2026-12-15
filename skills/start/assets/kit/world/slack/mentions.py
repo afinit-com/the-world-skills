@@ -20,7 +20,7 @@ from ..channels.base import task_card_lines
 from .as_human import normalize_message, safe_text
 from .blocks import context as context_block
 from .blocks import divider, fields, header, quiet_broadcasts, section, text_blocks
-from .post import note_guest_thread, thread_channel
+from .post import note_guest_thread, thread_approval_phrases, thread_channel
 from .rules import RULES_TEMPLATE, pre_approved_clause, slack_mrkdwn, split_approval_request
 from .run_footer import footer_context, run_fields
 from .ui import EMOJI_DONE, EMOJI_ERROR, EMOJI_QUEUED, EMOJI_WORKING, ToolTrail
@@ -31,7 +31,7 @@ from ..process.spawn import run_agent_oneshot
 from ..process.state import pending_approvals_snippet, record_result_usage
 from ..runners.base import reports_tool_done
 from ..toolkit import make_approval_gated, make_handoff_tool, make_mention_tool
-from ..types import Agent, MentionTrigger, RunResult, voice_clause
+from ..types import Agent, MentionTrigger, RunResult, message_language, voice_clause
 
 if TYPE_CHECKING:
     from ..harness import Harness
@@ -632,8 +632,9 @@ class MentionMixin:
         so. A turn a person asked for that was still running is not re-run, only
         reported: the person may have moved on, and re-running would act on a request
         they can no longer see being answered."""
-        ph = self.harness.approval_phrases
         for thread_ts, meta in list(self.state.get("threads", {}).items()):
+            # In the language of the thread it is posted in.
+            ph = thread_approval_phrases(self, language=meta.get("lang", ""))
             running = meta.pop("turn_running", None)
             if meta.get("handoffs"):
                 to = meta["handoffs"][0]["to"]
@@ -749,7 +750,7 @@ class MentionMixin:
 
     async def _handle_mention(
         self, thread_ts: str, text: str, event: dict, identity: str | None = None,
-        *, note: str = "", bot_hop: bool = False,
+        *, note: str = "", bot_hop: bool = False, language: str | None = None,
     ) -> None:
         """identity is the bot persona this turn answers as — the mentioned
         sub-persona for a bot-to-bot hop, or whatever a human addressed/the
@@ -757,7 +758,12 @@ class MentionMixin:
         unrecognized (e.g. a stale identity key after a WORLD.md edit).
         note goes into the prompt as-is (see _build_prompt).
         bot_hop counts this turn against the thread's bot-hop budget, here because
-        this is where a new thread's record is made (listener._dispatch_driver)."""
+        this is where a new thread's record is made (listener._dispatch_driver).
+        language is the language the turn's fixed text is shown in, for a harness with
+        per-language phrase sets. A caller that knows it passes it (a resumed approval
+        keeps its ask's language); otherwise it is read off `text`, except on a bot hop,
+        where the thread's own language wins over the other bot's wording. A turn with
+        nothing to go on keeps the thread's language, or the harness default."""
         identity = identity if identity in self.harness.personas else self.harness.main_persona.key
         persona = self.harness.personas[identity]
         msg_ts = event.get("ts", "")
@@ -772,10 +778,13 @@ class MentionMixin:
         meta["last_message_ts"] = time.time()
         if bot_hop:
             meta["bot_hops"] = meta.get("bot_hops", 0) + 1
+        if language is None:
+            language = ((meta.get("lang", "") if bot_hop else "")
+                        or message_language(text) or meta.get("lang", ""))
+        if language:
+            meta["lang"] = language
         self.save_state()
-        # The text the person wrote picks the progress text's language, when the
-        # harness opted in to per-language sets.
-        phrases = self.harness.status_phrases_for(identity, text)
+        phrases = self.harness.status_phrases_for(identity, language=language)
         await self._react(msg_ts, add=EMOJI_QUEUED, identity=identity)  # 👀 queued
         await self._set_thread_status(thread_ts, phrases.queued, identity=identity)
 
@@ -837,8 +846,8 @@ class MentionMixin:
 
         if turn.failed:
             await self.post(
-                f"⚠️ 응답 중 문제가 발생했습니다 ({turn.result.status}): "
-                f"{redact(turn.result.result_text)[:300]}",
+                phrases.turn_failed.format(status=turn.result.status)
+                + redact(turn.result.result_text)[:300],
                 identity=identity, thread_ts=thread_ts,
                 context=self._footer(run_fields(turn.result)),
             )
@@ -890,9 +899,13 @@ class MentionMixin:
         meta["last_message_ts"] = time.time()
         self.save_state()
         await self._react(msg_ts, add=EMOJI_QUEUED, identity=main)  # 👀
+        language = message_language(text) or meta.get("lang", "")
+        if language:
+            meta["lang"] = language
+        ph = thread_approval_phrases(self, language=language)
         author = event.get("user", "")
-        who = f"<@{author}>님의 요청" if author else "요청"
-        line = self.harness.approval_phrases.escalated.format(interface=f"<@{interface}>", who=who)
+        who = ph.escalated_by.format(who=author) if author else ph.escalated_anon
+        line = ph.escalated.format(interface=f"<@{interface}>", who=who)
         # Plain on purpose: the face's relay watcher reads this message's raw text.
         await self.post(f"{line}\n\n<@{interface}> {text}", identity=main, thread_ts=thread_ts,
                         plain=True)
@@ -967,15 +980,18 @@ class MentionMixin:
             ],
         )
 
+        language = message_language(text)
+        phrases = self.harness.status_phrases_for(identity, language=language)
         if turn.failed:
             await self.post(
-                f"⚠️ 릴레이 응답 중 문제가 발생했습니다 ({turn.result.status}): "
-                f"{redact(turn.result.result_text)[:300]}",
+                phrases.relay_failed.format(status=turn.result.status)
+                + redact(turn.result.result_text)[:300],
                 identity=identity,
             )
             return
 
-        header = "🔗 다른 채널에서 멘션됨" + (f" — <{permalink}|원본 보기>" if permalink else "")
+        header = phrases.relay_header + (
+            f" — <{permalink}|{phrases.relay_original}>" if permalink else "")
         body = f"{header}\n\n{slack_mrkdwn(turn.reply)}" if turn.reply else header
         new_ts = await self.post(body, identity=identity)
         if not new_ts:
@@ -988,6 +1004,7 @@ class MentionMixin:
             "last_message_ts": time.time(),
             "relay_channel": origin_channel,
             "relay_thread_ts": origin_thread_ts,
+            **({"lang": language} if language else {}),
         }
         self.save_state()
         if turn.approval_summary:

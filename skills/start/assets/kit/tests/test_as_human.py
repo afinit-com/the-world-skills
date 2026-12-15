@@ -24,7 +24,8 @@ POSIX_MODES = os.name != 'nt'
 class AsHumanTests(unittest.IsolatedAsyncioTestCase):
     def listener(self):
         obj = object.__new__(SlackListener)
-        obj.harness = SimpleNamespace(slack=SlackConfig(), main_persona=SimpleNamespace(key='main'))
+        obj.harness = SimpleNamespace(slack=SlackConfig(), main_persona=SimpleNamespace(key='main'),
+                                      approval_phrases_for=lambda _language='': ApprovalPhrases())
         obj.state = {'threads': {'1': {'persona': 'main'}}}
         obj._seen_msg_ts = {}
         obj.bot_user_id = 'UBOT'

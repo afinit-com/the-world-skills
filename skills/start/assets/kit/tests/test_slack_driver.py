@@ -62,7 +62,8 @@ class DriverRoutingTests(unittest.IsolatedAsyncioTestCase):
         obj = object.__new__(SlackListener)
         obj.harness = SimpleNamespace(
             main_persona=SimpleNamespace(key="main"), slack=_config(**config),
-            approval_phrases=ApprovalPhrases(), log=lambda _t: None)
+            approval_phrases=ApprovalPhrases(),
+            approval_phrases_for=lambda _language="": ApprovalPhrases(), log=lambda _t: None)
         obj.state = {"threads": {}}
         obj._seen_msg_ts = {}
         obj.bot_user_id = OURS
@@ -196,8 +197,9 @@ class DriverHopBudgetTests(unittest.IsolatedAsyncioTestCase):
         main = Persona(key="main", display="Main")
         obj.harness = SimpleNamespace(
             main_persona=main, personas={"main": main}, slack=_config(),
-            approval_phrases=ApprovalPhrases(), mention_tools=[], pre_approved_tools=[],
-            status_phrases_for=lambda _identity, _text="": StatusPhrases(),
+            approval_phrases=ApprovalPhrases(),
+            approval_phrases_for=lambda _language="": ApprovalPhrases(), mention_tools=[], pre_approved_tools=[],
+            status_phrases_for=lambda _identity, _text="", **_kw: StatusPhrases(),
             world_text=lambda: "WORLD", log=lambda _t: None)
         obj.state = {"threads": {}, "pending_approvals": []}
         obj._seen_msg_ts = {}

@@ -63,6 +63,7 @@ from ..process.spawn import run_agent_oneshot
 from ..process.state import pending_approvals_snippet, record_result_usage
 from ..slack.approvals import MAX_PENDING_APPROVALS
 from ..slack.approvals import ApprovalMixin as _Grants
+from ..slack.post import thread_approval_phrases
 from ..slack.rules import (
     LAST_HOP_NOTE_UNATTENDED,
     SKILL_RULE,
@@ -71,7 +72,7 @@ from ..slack.rules import (
 )
 from ..slack.run_footer import format_run_footer, run_fields
 from ..toolkit import make_approval_gated, make_handoff_tool
-from ..types import MESSAGE_FORMAT, Agent, MentionTrigger, voice_clause
+from ..types import MESSAGE_FORMAT, Agent, MentionTrigger, message_language, voice_clause
 
 if TYPE_CHECKING:
     from ..harness import Harness
@@ -486,11 +487,13 @@ class DiscordGateway:
 
     async def _handle_turn(
         self, thread_id: str, text: str, *, asker: str, exclude_id: str = "",
-        identity: str | None = None, note: str = "",
+        identity: str | None = None, note: str = "", language: str | None = None,
     ) -> None:
         """One persona's turn in one thread (the main persona unless a handoff or an
         approval names another): prompt, tools, run, post, maybe ask, then any handoffs
-        the turn queued."""
+        the turn queued. `language` works as on Slack (MentionMixin._handle_mention): a
+        resumed approval passes its ask's; a person's text sets it; a handoff (no
+        asker) keeps the thread's."""
         persona = self.harness.personas.get(identity or "") or self.harness.main_persona
         identity = persona.key
         meta = self.state["threads"].setdefault(thread_id, {
@@ -498,6 +501,10 @@ class DiscordGateway:
             "persona": identity, "created": time.time(),
         })
         meta["last_message_ts"] = time.time()
+        if language is None:
+            language = ((message_language(text) if asker else "") or meta.get("lang", ""))
+        if language:
+            meta["lang"] = language
         self.save_state()
 
         transcript = await self._transcript(thread_id, exclude_id)
@@ -543,8 +550,11 @@ class DiscordGateway:
         reply, summary = split_approval_request(result.result_text)
 
         if summary is None and result.status != "ok":
+            language = (self.state["threads"].get(thread_id) or {}).get("lang", "")
+            phrases = self.harness.status_phrases_for(identity, language=language)
             await self.post(
-                f"⚠️ 응답 중 문제가 발생했습니다 ({result.status}): {redact(result.result_text)[:300]}",
+                phrases.turn_failed.format(status=result.status)
+                + redact(result.result_text)[:300],
                 identity=identity, thread_ts=thread_id,
             )
             return
@@ -575,7 +585,7 @@ class DiscordGateway:
         self._draining.add(thread_id)
         try:
             meta = self.state["threads"].get(thread_id) or {}
-            ph = self.harness.approval_phrases
+            ph = thread_approval_phrases(self, thread_id)
             while meta.get("handoffs"):
                 handoff = meta["handoffs"][0]
                 try:
@@ -611,10 +621,10 @@ class DiscordGateway:
     async def resume_after_restart(self) -> None:
         """Once connected: re-run queued handoffs (with a line saying so), and report a
         person's turn that a restart cut short without re-running it."""
-        ph = self.harness.approval_phrases
         for thread_id, meta in list(self.state.get("threads", {}).items()):
             if meta.get("channel") != "discord":
                 continue
+            ph = thread_approval_phrases(self, language=meta.get("lang", ""))
             running = meta.pop("turn_running", None)
             try:
                 if meta.get("handoffs"):
@@ -654,11 +664,12 @@ class DiscordGateway:
     # --- approvals -----------------------------------------------------------------
 
     async def post_approval_buttons(self, thread_id: str, summary: str, requester: str = "") -> None:
+        language = (self.state["threads"].get(thread_id) or {}).get("lang", "")
+        ph = thread_approval_phrases(self, language=language)
         _hash, files = approval_scope.fingerprint(self.thread_worktree(thread_id))
-        scope_line = approval_scope.describe(files)
+        scope_line = approval_scope.describe(files, ph)
         if scope_line:
             summary = f"{summary}\n{scope_line}"
-        ph = self.harness.approval_phrases
         approver = self.config.approver
         text = ph.request_fallback.format(
             mention=f"<@{approver}> " if approver else "",
@@ -672,7 +683,7 @@ class DiscordGateway:
         self.state.setdefault("pending_approvals", []).append({
             "msg_ts": mid, "thread_ts": thread_id, "requester": requester or
             self.harness.main_persona.key, "summary": summary[:300], "ts": time.time(),
-            "channel": "discord",
+            "channel": "discord", "lang": language,
         })
         self.state["pending_approvals"] = self.state["pending_approvals"][-MAX_PENDING_APPROVALS:]
         self.save_state()
@@ -684,7 +695,7 @@ class DiscordGateway:
         the thread WE recorded for that ask."""
         ph = self.harness.approval_phrases
         if click.custom_id not in (APPROVE_ID, DENY_ID):
-            await click.ephemeral("이 버튼은 이 하네스가 처리하지 않습니다.")
+            await click.ephemeral(ph.button_not_ours)
             return
         if not self.config.is_approver(click.user_id):
             approver = self.config.approver
@@ -697,8 +708,11 @@ class DiscordGateway:
         entry = next((p for p in pending if p.get("msg_ts") == click.message_id
                       and p.get("channel") == "discord"), None)
         if entry is None:
-            await click.ephemeral("이 승인 요청은 이미 처리됐거나 더는 유효하지 않습니다.")
+            await click.ephemeral(ph.approval_stale)
             return
+        # From here on the ask is known: its own language, as on Slack.
+        language = entry.get("lang", "")
+        ph = thread_approval_phrases(self, language=language)
 
         approved = click.custom_id == APPROVE_ID
         thread_id = entry["thread_ts"]
@@ -728,7 +742,8 @@ class DiscordGateway:
         # button path learned this the hard way: a grant nobody resumes is never spent).
         note = ph.resume_approved if approved else ph.resume_rejected
         await self._handle_turn(thread_id, note, asker=click.user_id,
-                                identity=entry.get("requester") or None)
+                                identity=entry.get("requester") or None,
+                                language=language or None)
 
 
 __all__ = [
