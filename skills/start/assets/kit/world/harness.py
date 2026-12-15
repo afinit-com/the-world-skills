@@ -41,6 +41,7 @@ from .types import (
     ScheduleTrigger,
     SlackConfig,
     StatusPhrases,
+    message_language,
 )
 from .world_doc import world_doc_problems
 
@@ -122,6 +123,7 @@ class Harness:
         mention_tools: list | None = None,
         pre_approved_tools: list[str] | None = None,
         status_phrases: StatusPhrases | None = None,
+        status_phrases_by_language: dict[str, StatusPhrases] | None = None,
         approval_phrases: ApprovalPhrases | None = None,
         mention_model: str = "haiku",
         run_footer: bool = True,
@@ -199,6 +201,11 @@ class Harness:
         # a Persona with its own status_phrases overrides this — see
         # status_phrases_for().
         self.status_phrases = status_phrases or StatusPhrases()
+        # Opt-in: phrase sets keyed by message_language() ("ko", "en"). A mention turn
+        # then shows its progress text in the language of the message that started it;
+        # a turn with nothing to go on, or a language with no set, gets status_phrases.
+        # None (the default) keeps one language per harness, as before.
+        self.status_phrases_by_language = dict(status_phrases_by_language or {})
         # Every user-visible string in the approval flow (and the bot-hop stop
         # notice). Korean by default so existing harnesses are untouched; a harness
         # whose channel is not Korean overrides it, because answering an English
@@ -365,12 +372,20 @@ class Harness:
                 return a.persona
         return self.main_persona
 
-    def status_phrases_for(self, identity: str) -> StatusPhrases:
-        """A Persona's own status_phrases (voice-matched), or this harness's
-        default if that persona didn't set one."""
+    def status_phrases_for(self, identity: str, text: str = "") -> StatusPhrases:
+        """A Persona's own status_phrases (voice-matched) first. Otherwise, when the
+        harness gave sets per language, the set for the language of `text` (the
+        message that started the turn). Otherwise this harness's default.
+
+        A Persona's own set still wins: it was written for that persona's voice, and a
+        harness that wants it per language can leave it unset."""
         persona = self.personas.get(identity)
         if persona and persona.status_phrases:
             return persona.status_phrases
+        if self.status_phrases_by_language:
+            chosen = self.status_phrases_by_language.get(message_language(text))
+            if chosen:
+                return chosen
         return self.status_phrases
 
     def world_text(self) -> str:

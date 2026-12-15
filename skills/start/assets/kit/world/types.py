@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import calendar
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path, PureWindowsPath
@@ -234,10 +235,13 @@ class ScheduleTrigger:
 
 @dataclass
 class StatusPhrases:
-    """Customizable text for status banners and stall-escalation reactions.
+    """Customizable text for status banners, stall-escalation reactions and the tool
+    trail (the live "working" line and the end-of-turn audit).
 
     Defaults are neutral Korean. Override per Persona to match the world selected for
-    a harness; otherwise Harness.status_phrases is used.
+    a harness; otherwise Harness.status_phrases is used. A field left at its default
+    keeps today's text, so a harness can translate the banners and leave the trail, or
+    the other way round.
     """
 
     queued: str = "요청을 확인하는 중..."
@@ -246,8 +250,89 @@ class StatusPhrases:
     stall_soft: str = "아직 작업 중이에요..."           # auto-upgrades at 10s
     stall_hard: str = "생각보다 오래 걸리고 있어요..."  # auto-upgrades at 30s
 
+    # The live trail line; {n} = this call's number in the turn. The tool name and an
+    # input preview follow it.
+    working: str = "⚙️ 작업 중 (#{n})"
+    # The audit's head line after its icon; {n} = how many calls the turn made.
+    # `tools_used_one` is used when n is 1, so a language can make it singular.
+    tools_used: str = "툴 {n}회 사용"
+    tools_used_one: str = "툴 {n}회 사용"
+    ended_failed: str = " (실패로 종료)"
+    slowest: str = "가장 오래 걸린 호출"
+    error: str = "오류"
+    continued: str = "(계속)"
+    # A turn that only loaded a skill; {tool} = the skill tool's name.
+    skill_only: str = ("ℹ️ 이 턴은 스킬 문서만 불러왔고(`{tool}`) 다른 툴은 실행하지 않았습니다. "
+                       "스킬을 읽은 것이지 실행한 것은 아닙니다.")
+    # Durations: {s} = seconds, {m} = whole minutes.
+    seconds_tenths: str = "{s:.1f}초"   # under 10s
+    seconds: str = "{s:.0f}초"          # under a minute
+    minutes: str = "{m}분"
+    minutes_seconds: str = "{m}분 {s}초"
+
     def tool_text(self, tool_name: str) -> str:
         return self.tool.format(tool=tool_name)
+
+    def working_text(self, n: int) -> str:
+        return self.working.format(n=n)
+
+    def tools_used_text(self, n: int) -> str:
+        return (self.tools_used_one if n == 1 else self.tools_used).format(n=n)
+
+    def skill_only_text(self, tool: str) -> str:
+        return self.skill_only.format(tool=tool)
+
+    def duration_text(self, seconds: float) -> str:
+        if seconds < 10:
+            return self.seconds_tenths.format(s=seconds)
+        if seconds < 60:
+            return self.seconds.format(s=seconds)
+        minutes, rest = divmod(int(seconds), 60)
+        if rest:
+            return self.minutes_seconds.format(m=minutes, s=rest)
+        return self.minutes.format(m=minutes)
+
+
+ENGLISH_STATUS_PHRASES = StatusPhrases(
+    queued="Checking the request...",
+    thinking="Thinking...",
+    tool="Running {tool}...",
+    stall_soft="Still working...",
+    stall_hard="Taking longer than expected...",
+    working="⚙️ Working (#{n})",
+    tools_used="Used {n} tools",
+    tools_used_one="Used {n} tool",
+    ended_failed=" (ended with a failure)",
+    slowest="slowest call",
+    error="error",
+    continued="(continued)",
+    skill_only=("ℹ️ This turn only loaded a skill (`{tool}`) and ran no other tool. "
+                "Reading a skill is not running it."),
+    seconds_tenths="{s:.1f}s",
+    seconds="{s:.0f}s",
+    minutes="{m}m",
+    minutes_seconds="{m}m {s}s",
+)
+"""A ready English set, so a harness need not retype one. The Korean set is
+StatusPhrases() itself."""
+
+_HANGUL = re.compile("[\u1100-\u11ff\u3130-\u318f\uac00-\ud7a3]")
+_SLACK_TOKEN = re.compile(r"<[^>]*>")
+
+
+def message_language(text: str) -> str:
+    """"ko" when the message has any Hangul, "en" when it has other words, "" when it
+    has nothing to go on (empty, or only mentions, links and emoji codes).
+
+    Deterministic on purpose: the progress text is written by harness code before the
+    model says anything, so it cannot ask the model. A mixed message counts as Korean,
+    since a Korean speaker writes English names and terms far more often than the
+    reverse."""
+    text = _SLACK_TOKEN.sub(" ", text or "")
+    text = re.sub(r":[a-z0-9_+\-]+:", " ", text)
+    if _HANGUL.search(text):
+        return "ko"
+    return "en" if re.search(r"[^\W\d_]", text) else ""
 
 
 @dataclass
