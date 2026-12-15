@@ -24,10 +24,11 @@ from typing import TYPE_CHECKING
 
 from .approval_text import decision_from_text, relay_decision
 from .blocks import text_blocks
-from .post import slack_call, thread_channel
+from .post import slack_call, thread_approval_phrases, thread_channel, thread_language
 from .rules import LAST_HOP_NOTE
 from ..process import approval_scope
 from ..process.ledger import LedgerFabricationError, append_ledger
+from ..types import ApprovalPhrases
 
 if TYPE_CHECKING:
     from slack_sdk.web.async_client import AsyncWebClient
@@ -40,7 +41,7 @@ MAX_PENDING_APPROVALS = 50
 _TASK_ID = re.compile(r"\d{8}-[0-9a-f]{4}")
 # Told only to whoever clicked a button with no open ask behind it. Same words as the
 # Discord gateway's: the clicker needs to know the click did nothing, the thread does not.
-APPROVAL_STALE = "이 승인 요청은 이미 처리됐거나 더는 유효하지 않습니다."
+APPROVAL_STALE = ApprovalPhrases().approval_stale  # the default; the click uses the thread's set
 
 
 def _valid_approvers(slack, phrases) -> str:
@@ -81,12 +82,7 @@ class ApprovalMixin:
             append_ledger(self.harness, entry)
         except LedgerFabricationError as exc:
             self.harness.log(f"ledger refused a real decision ({entry.get('kind')}): {exc}")
-            await self.post(
-                "⚠️ 결정은 반영됐지만 감사 기록(ledger.jsonl)에 남기지 못했습니다 — "
-                "이 하네스의 Slack 리스너가 연결된 것으로 표시되어 있지 않습니다. "
-                "감사 기록에 구멍이 생겼으니 하네스 배선을 확인해 주세요.",
-                thread_ts=thread_ts,
-            )
+            await self.post(thread_approval_phrases(self, thread_ts).ledger_gap, thread_ts=thread_ts)
 
     async def post_approval_buttons(
         self,
@@ -136,8 +132,12 @@ class ApprovalMixin:
         # Name the files in the ask. The fingerprint is what the code compares; a human
         # cannot review a hash, and "approve this" with nothing but a sentence from the
         # agent is the same unverifiable promise everywhere else in this kit refuses.
+        # The language of the turn that raised this ask, kept with the ask so every
+        # later message about it (the click, a typed decision, the resume) matches.
+        language = thread_language(self, thread_ts)
+        ph = thread_approval_phrases(self, language=language)
         _hash, scope_files = approval_scope.fingerprint(self.thread_worktree(thread_ts))
-        scope_line = approval_scope.describe(scope_files)
+        scope_line = approval_scope.describe(scope_files, ph)
         if scope_line:
             summary = f"{summary}\n{scope_line}"
         for pending in self.state.get("pending_approvals", []):
@@ -152,11 +152,10 @@ class ApprovalMixin:
                 # No preview: an unfurl of the card copies its buttons, and Slack keeps
                 # showing them after the card itself is answered (found live).
                 await self.post(
-                    f"대기 중인 승인 요청: <https://slack.com/archives/{here}/p{ts}|기존 승인 카드>",
+                    ph.pending_pointer.format(link=f"https://slack.com/archives/{here}/p{ts}"),
                     thread_ts=thread_ts, unfurl=False,
                 )
                 return
-        ph = self.harness.approval_phrases
         resp = await slack_call(self.web, "chat_postMessage",
             channel=here,
             thread_ts=thread_ts,
@@ -184,6 +183,7 @@ class ApprovalMixin:
             "scope_hash": _hash,
             "reply_channel": reply_channel or here,
             "reply_thread_ts": reply_thread_ts or thread_ts,
+            "lang": language,
             "ts": time.time(),
         })
         self.state["pending_approvals"] = self.state["pending_approvals"][-MAX_PENDING_APPROVALS:]
@@ -237,11 +237,12 @@ class ApprovalMixin:
         # Deny is deliberately NOT gated this way: revoking a grant that should never have
         # existed is the one repair an approver must always be able to make, and a thread
         # with no pending ask is exactly where a bad grant hides.
+        # The ask's own language, not the approver's: "approve" typed into a thread that
+        # asked in Korean is still an answer to a Korean ask.
+        language = (here[0].get("lang") if here else "") or meta.get("lang", "")
+        ph = thread_approval_phrases(self, language=language)
         if approved and not here:
-            await self.post(
-                self.harness.approval_phrases.nothing_pending,
-                thread_ts=thread_ts,
-            )
+            await self.post(ph.nothing_pending, thread_ts=thread_ts)
             self.harness.log(f"approval message in thread {thread_ts} answered no pending ask — ignored")
             return True
 
@@ -288,12 +289,10 @@ class ApprovalMixin:
         })
         if approved:
             remaining = len(here) - 1
-            ph = self.harness.approval_phrases
             tail = ph.approved_tail.format(n=remaining) if remaining else ""
             note = f": {answered_summary[:120]}" if answered_summary else ""
             await self.post(ph.approved_msg.format(who=author, note=note, tail=tail), thread_ts=thread_ts)
         else:
-            ph = self.harness.approval_phrases
             tail = ph.rejected_tail.format(n=len(here)) if here else ""
             await self.post(ph.rejected_msg.format(who=author, tail=tail), thread_ts=thread_ts)
         # Resume the REQUESTER persona so it can finish the job it was blocked on — the
@@ -305,7 +304,8 @@ class ApprovalMixin:
         # requester to resume and no grant, so its write tool stays refused — it can only
         # reply, which is exactly the intended behavior.
         resume_persona = (here[0].get("requester") if approved else None) or meta.get("persona")
-        await self._handle_mention(thread_ts, text, event, resume_persona)
+        await self._handle_mention(thread_ts, text, event, resume_persona,
+                                   language=language or None)
         return True
 
     @property
@@ -481,7 +481,7 @@ class ApprovalMixin:
         to_name = ids.get(to_identity, {}).get("display", to_identity)
         addressee = self.harness.slack.addressee
         mention = f"<@{addressee}> " if addressee else ""
-        ph = self.harness.approval_phrases
+        ph = thread_approval_phrases(self, thread_ts)
         text = ph.hop_request.format(
             n=n, mention=mention, from_name=from_name, to_name=to_name, summary=summary,
         )
@@ -509,7 +509,7 @@ class ApprovalMixin:
         the ledger, which is the only durable record of who tried to hand what to whom —
         state's thread entries are pruned after 14 days of quiet."""
         slack = self.harness.slack
-        ph = self.harness.approval_phrases
+        ph = thread_approval_phrases(self, thread_ts)
         meta = self.state.get("threads", {}).get(thread_ts) or {}
         hop = meta.pop("pending_hop", None)
         if hop is None:
@@ -609,7 +609,7 @@ class ApprovalMixin:
         # a misconfigured harness, not a local dry-run, and skipping the check there let
         # anyone in the channel approve an outward action into the ledger.
         if not slack.is_approver(clicker):
-            phrases = self.harness.approval_phrases
+            phrases = thread_approval_phrases(self, thread_ts)
             valid = _valid_approvers(slack, phrases)
             text = (phrases.not_approver.format(who=clicker, valid=valid) if valid
                     else phrases.no_approver.format(env=slack.approver_env))
@@ -682,7 +682,6 @@ class ApprovalMixin:
         if action_id not in ("world_approve", "world_deny"):
             return
         approved = action_id == "world_approve"
-        ph = self.harness.approval_phrases
 
         pending = self.state.get("pending_approvals", [])
         # A click decides the ask its OWN message posted, and nothing else. This used to
@@ -695,7 +694,7 @@ class ApprovalMixin:
         # hears that it is gone.
         entry = next((p for p in pending if msg_ts and p.get("msg_ts") == msg_ts), None)
         if entry is None:
-            await self._tell_clicker(clicker, thread_ts, APPROVAL_STALE)
+            await self._tell_clicker(clicker, thread_ts, thread_approval_phrases(self, thread_ts).approval_stale)
             self.harness.log(
                 f"{action_id} click on {msg_ts or '?'} in thread {thread_ts} matched no "
                 "pending ask — ignored"
@@ -704,6 +703,8 @@ class ApprovalMixin:
         # Spend the ask BEFORE the first await: a double click arrives as two events, and
         # the second must find nothing to decide (the Discord gateway does the same).
         self.state["pending_approvals"] = [p for p in pending if p is not entry]
+        language = entry.get("lang") or thread_language(self, thread_ts)
+        ph = thread_approval_phrases(self, language=language)
         await resolve_buttons(
             (ph.resolved_approved if approved else ph.resolved_rejected).format(who=clicker)
         )
@@ -775,7 +776,8 @@ class ApprovalMixin:
         # into that channel cannot forge one, nor move a captured one to another thread.
         await self.notify_thread(
             reply_thread or thread_ts,
-            relay_decision(approved, reply_thread or thread_ts, msg_ts),
+            relay_decision(approved, reply_thread or thread_ts, msg_ts,
+                           body=ph.relay_approved_body if approved else ph.relay_rejected_body),
             channel=reply_channel or None,
         )
 
@@ -795,11 +797,7 @@ class ApprovalMixin:
         own_channel = not reply_channel or reply_channel == thread_channel(self, thread_ts)
         meta = self.state.get("threads", {}).get(thread_ts)
         if own_channel and meta is not None:
-            note = (
-                self.harness.approval_phrases.resume_approved
-                if approved else
-                self.harness.approval_phrases.resume_rejected
-            )
+            note = ph.resume_approved if approved else ph.resume_rejected
             # Resume the REQUESTER on approval, not the thread's origin persona — the
             # exact fix on_approver_message already carries (its comment: "resuming the
             # read-only author instead would wake a persona that can never spend the
@@ -809,4 +807,5 @@ class ApprovalMixin:
             # same thread. On a denial there is no grant to spend; the
             # origin persona replies, as before.
             resume = (requester if approved else None) or meta.get("persona")
-            await self._handle_mention(thread_ts, note, {"ts": "", "user": clicker}, resume)
+            await self._handle_mention(thread_ts, note, {"ts": "", "user": clicker}, resume,
+                                       language=language or None)

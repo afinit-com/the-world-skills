@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import unittest
 
+from world.types import StatusPhrases
+
 from world.slack.rules import slack_mrkdwn
 
 
@@ -58,7 +60,8 @@ class RelayReplyMarkdownTests(unittest.IsolatedAsyncioTestCase):
         mixin = MentionMixin()
         mixin.harness = SimpleNamespace(
             main_persona=SimpleNamespace(key='lumen'), world_text=lambda: '',
-            mention_tools=[], slack=SimpleNamespace(addressee=None))
+            mention_tools=[], slack=SimpleNamespace(addressee=None),
+            status_phrases_for=lambda _identity, _text='', **_kw: StatusPhrases())
         mixin.web = SimpleNamespace(chat_getPermalink=AsyncMock(return_value={}))
         mixin._thread_transcript = AsyncMock(return_value='')
         mixin._rules_for = lambda identity, persona: ''

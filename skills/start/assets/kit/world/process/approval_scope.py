@@ -78,13 +78,16 @@ def fingerprint(worktree: Path | None) -> tuple[str, list[str]]:
     return compute_scope_hash(Path(worktree), files, []), files
 
 
-def describe(files: list[str]) -> str:
+def describe(files: list[str], phrases=None) -> str:
     """The line a human reads under the approval buttons. Names, not a hash: the
     fingerprint is for the code to compare, the file list is what makes the ask
-    reviewable."""
+    reviewable. `phrases` is the ask's ApprovalPhrases (scope_files, more_files);
+    without one the line is the default Korean."""
     if not files:
         return ""
+    line = getattr(phrases, "scope_files", "대상 {n}개 파일: {shown}")
+    more = getattr(phrases, "more_files", " 외 {n}개")
     shown = ", ".join(f"`{f}`" for f in files[:MAX_LISTED])
     if len(files) > MAX_LISTED:
-        shown += f" 외 {len(files) - MAX_LISTED}개"
-    return f"대상 {len(files)}개 파일: {shown}"
+        shown += more.format(n=len(files) - MAX_LISTED)
+    return line.format(n=len(files), shown=shown)

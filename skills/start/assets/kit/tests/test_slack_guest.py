@@ -36,7 +36,8 @@ def _listener(**config) -> SlackListener:
     obj = object.__new__(SlackListener)
     obj.harness = SimpleNamespace(
         main_persona=SimpleNamespace(key="main"), slack=_config(**config),
-        approval_phrases=ApprovalPhrases(), log=lambda _t: None)
+        approval_phrases=ApprovalPhrases(),
+            approval_phrases_for=lambda _language="": ApprovalPhrases(), log=lambda _t: None)
     obj.state = {"threads": {}}
     obj._seen_msg_ts = {}
     obj._guest_ts = {}
@@ -293,7 +294,7 @@ class GuestThreadTests(unittest.IsolatedAsyncioTestCase):
         obj = self.listener()
         del obj._handle_mention                            # the real mention turn
         obj._set_thread_status = AsyncMock()
-        obj.harness.status_phrases_for = lambda _identity, _text="": SimpleNamespace(queued="queued")
+        obj.harness.status_phrases_for = lambda _identity, _text="", **_kw: SimpleNamespace(queued="queued")
         obj._thread_transcript = AsyncMock(side_effect=RuntimeError("stop after the reaction"))
         with self.assertRaises(RuntimeError):
             await obj._handle_mention("90.0", "go on", {"ts": "300.1", "user": "U0AAAAAAA"})
@@ -305,11 +306,13 @@ class GuestThreadTests(unittest.IsolatedAsyncioTestCase):
         obj._set_thread_status = AsyncMock()
         seen = []
         obj.harness.status_phrases_for = (
-            lambda identity, text="": seen.append(text) or SimpleNamespace(queued="queued"))
+            lambda identity, text="", language=None:
+                seen.append(language) or SimpleNamespace(queued="queued"))
         obj._thread_transcript = AsyncMock(side_effect=RuntimeError("stop after the status"))
         with self.assertRaises(RuntimeError):
             await obj._handle_mention("90.0", "status of the build?", {"ts": "300.2", "user": PERSON})
-        self.assertEqual(["status of the build?"], seen)
+        self.assertEqual(["en"], seen)
+        self.assertEqual("en", obj.state["threads"]["90.0"]["lang"])
 
     async def test_a_hand_off_to_the_face_is_posted_in_the_guest_thread(self) -> None:
         # escalate_human_mentions: the mention is inside somebody else's thread, so the

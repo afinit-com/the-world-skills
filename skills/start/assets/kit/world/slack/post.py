@@ -66,6 +66,23 @@ def note_guest_thread(listener, meta: dict, event: dict) -> None:
         remember_channel(listener, event.get("ts"), meta["channel"])
 
 
+def thread_language(listener, ts: str | None) -> str:
+    """The language a thread's last person-started turn was in (message_language()),
+    or "" when none was recorded."""
+    if not ts:
+        return ""
+    meta = (getattr(listener, "state", None) or {}).get("threads", {}).get(ts) or {}
+    return meta.get("lang", "")
+
+
+def thread_approval_phrases(listener, ts: str | None = "", language: str | None = None):
+    """The approval phrases for `language`, or for the thread's own language. A harness
+    with no per-language sets always gets Harness.approval_phrases."""
+    if language is None:
+        language = thread_language(listener, ts)
+    return listener.harness.approval_phrases_for(language)
+
+
 def thread_channel(listener, ts: str | None) -> str | None:
     """The channel a thread, or a message that mentioned us, is in.
 

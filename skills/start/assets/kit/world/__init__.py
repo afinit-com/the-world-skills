@@ -92,6 +92,7 @@ from .types import (  # noqa: E402
     SlackConfig,
     StatusPhrases,
     ENGLISH_STATUS_PHRASES,
+    ENGLISH_APPROVAL_PHRASES,
     message_language,
 )
 
@@ -118,6 +119,7 @@ __all__ = [
     "SlackConfig",
     "StatusPhrases",
     "ENGLISH_STATUS_PHRASES",
+    "ENGLISH_APPROVAL_PHRASES",
     "message_language",
     "TickTask",
     "ToolSpec",

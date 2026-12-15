@@ -574,6 +574,7 @@ class FakeHandoffListener(MentionMixin):
         self.harness = SimpleNamespace(
             main_persona=SimpleNamespace(key="guide", display="Guide"),
             approval_phrases=ApprovalPhrases(),
+            approval_phrases_for=lambda _language="": ApprovalPhrases(),
         )
         self.identities = {"guide": {"display": "Guide"}, "lumen": {"display": "Lumen"}}
         self.state = {"threads": threads or {}}

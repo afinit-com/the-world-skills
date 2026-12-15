@@ -125,6 +125,7 @@ class Harness:
         status_phrases: StatusPhrases | None = None,
         status_phrases_by_language: dict[str, StatusPhrases] | None = None,
         approval_phrases: ApprovalPhrases | None = None,
+        approval_phrases_by_language: dict[str, ApprovalPhrases] | None = None,
         mention_model: str = "haiku",
         run_footer: bool = True,
         extra_personas: list[Persona] | None = None,
@@ -211,6 +212,10 @@ class Harness:
         # whose channel is not Korean overrides it, because answering an English
         # question and then offering a `✅ 승인` button is two languages in one thread.
         self.approval_phrases = approval_phrases or ApprovalPhrases()
+        # Opt-in, like status_phrases_by_language: the set for the language of the turn
+        # that raised an approval request. Kept with the pending request, so the card,
+        # the decision reply and the resume use one language.
+        self.approval_phrases_by_language = dict(approval_phrases_by_language or {})
         # The line that closes a single finding announcement in the bot channel — the
         # reply hint + the approval-doctrine reminder, in the harness's own voice. `{approver}`
         # is substituted with the addressee mention (or ""). Overridden per harness so the
@@ -372,10 +377,13 @@ class Harness:
                 return a.persona
         return self.main_persona
 
-    def status_phrases_for(self, identity: str, text: str = "") -> StatusPhrases:
+    def status_phrases_for(
+        self, identity: str, text: str = "", *, language: str | None = None,
+    ) -> StatusPhrases:
         """A Persona's own status_phrases (voice-matched) first. Otherwise, when the
         harness gave sets per language, the set for the language of `text` (the
-        message that started the turn). Otherwise this harness's default.
+        message that started the turn), or for `language` when the caller already knows
+        it. Otherwise this harness's default.
 
         A Persona's own set still wins: it was written for that persona's voice, and a
         harness that wants it per language can leave it unset."""
@@ -383,10 +391,17 @@ class Harness:
         if persona and persona.status_phrases:
             return persona.status_phrases
         if self.status_phrases_by_language:
-            chosen = self.status_phrases_by_language.get(message_language(text))
+            if language is None:
+                language = message_language(text)
+            chosen = self.status_phrases_by_language.get(language)
             if chosen:
                 return chosen
         return self.status_phrases
+
+    def approval_phrases_for(self, language: str = "") -> ApprovalPhrases:
+        """The approval set for `language` (a message_language() value) when the
+        harness gave sets per language, else this harness's default."""
+        return self.approval_phrases_by_language.get(language) or self.approval_phrases
 
     def world_text(self) -> str:
         return self.world_doc.read_text(encoding="utf-8") if self.world_doc.exists() else ""
