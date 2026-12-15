@@ -604,17 +604,20 @@ class MentionMixin:
         meta = self.state["threads"].get(thread_ts) or {}
         while meta.get("handoffs"):
             handoff = meta["handoffs"][0]
+            # The handoff line is progress, so a quiet thread does not get it; the
+            # teammate's own reply still lands there.
             if not handoff.get("announced"):
                 handoff["announced"] = True
                 self.save_state()
-                to_name = self.identities.get(handoff["to"], {}).get("display", handoff["to"])
-                # Mentions stripped: this line is a record, and a <@id> left in it would
-                # come back as a bot-authored mention and dispatch the teammate twice.
-                shown = re.sub(r"<@[A-Z0-9]+>", "", handoff["text"]).strip()[:1500]
-                await self.post(f"→ {to_name}: {shown}",
-                                identity=handoff["from"], thread_ts=thread_ts,
-                                blocks=[section(f"*→ {to_name}*"),
-                                        *text_blocks(slack_mrkdwn(shown), headline=False)])
+                if self._trail_detail(thread_ts) != "quiet":
+                    to_name = self.identities.get(handoff["to"], {}).get("display", handoff["to"])
+                    # Mentions stripped: this line is a record, and a <@id> left in it would
+                    # come back as a bot-authored mention and dispatch the teammate twice.
+                    shown = re.sub(r"<@[A-Z0-9]+>", "", handoff["text"]).strip()[:1500]
+                    await self.post(f"→ {to_name}: {shown}",
+                                    identity=handoff["from"], thread_ts=thread_ts,
+                                    blocks=[section(f"*→ {to_name}*"),
+                                            *text_blocks(slack_mrkdwn(shown), headline=False)])
             try:
                 await self._dispatch_bot_hop(
                     thread_ts, handoff["text"], {"ts": "", "user": ""},
@@ -748,6 +751,11 @@ class MentionMixin:
         reply, approval_summary = split_approval_request(result.result_text)
         return MentionTurn(result, reply, approval_summary)
 
+    def _trail_detail(self, thread_ts: str) -> str:
+        """full | brief | quiet for this thread's channel (SlackConfig.trail_detail_for)."""
+        detail_for = getattr(self.harness.slack, "trail_detail_for", None)
+        return detail_for(thread_channel(self, thread_ts)) if detail_for else "full"
+
     async def _handle_mention(
         self, thread_ts: str, text: str, event: dict, identity: str | None = None,
         *, note: str = "", bot_hop: bool = False, language: str | None = None,
@@ -786,7 +794,8 @@ class MentionMixin:
         self.save_state()
         phrases = self.harness.status_phrases_for(identity, language=language)
         await self._react(msg_ts, add=EMOJI_QUEUED, identity=identity)  # 👀 queued
-        await self._set_thread_status(thread_ts, phrases.queued, identity=identity)
+        if self._trail_detail(thread_ts) != "quiet":
+            await self._set_thread_status(thread_ts, phrases.queued, identity=identity)
 
         transcript = await self._thread_transcript(thread_ts, exclude_ts=event.get("ts", ""))
         origin_channel = meta.get("relay_channel", "")
@@ -826,12 +835,14 @@ class MentionMixin:
     async def _answer(self, thread_ts, identity, persona, prompt, tools, msg_ts, phrases) -> None:
         """The run-and-post half of _handle_mention."""
         await self._react(msg_ts, add=EMOJI_WORKING, remove=EMOJI_QUEUED, identity=identity)  # 🤔
-        await self._set_thread_status(thread_ts, phrases.thinking, identity=identity)
+        detail = self._trail_detail(thread_ts)
+        if detail != "quiet":
+            await self._set_thread_status(thread_ts, phrases.thinking, identity=identity)
         # Only a runner that reports when a call returns can time one; with any other
         # the trail keeps its untimed behaviour instead of waiting on a signal that
         # never comes.
         timed = reports_tool_done(self.harness.agent_runner())
-        trail = ToolTrail(self, identity, thread_ts, msg_ts, phrases, timed=timed)
+        trail = ToolTrail(self, identity, thread_ts, msg_ts, phrases, timed=timed, detail=detail)
         turn = await self._run_mention_turn(
             identity, persona, prompt, tools=tools, on_tool=trail.tool,
             on_tool_done=trail.tool_done if timed else None,
@@ -842,7 +853,8 @@ class MentionMixin:
         await self._react(  # 🤔 (or 🥱/😨 after a stall) -> 👍/😱
             msg_ts, add=EMOJI_DONE if ok else EMOJI_ERROR, remove=trail.showing, identity=identity,
         )
-        await self._set_thread_status(thread_ts, "", identity=identity)  # clear on finish
+        if detail != "quiet":
+            await self._set_thread_status(thread_ts, "", identity=identity)  # clear on finish
 
         if turn.failed:
             await self.post(

@@ -152,7 +152,13 @@ class ToolTrail:
     and the stall timers stay down while a call is in flight. Without it the trail
     behaves as it always did: no durations, timers restarted at each tool start. A call
     whose return is never reported shows no duration, and keeps the timers down until
-    the turn ends."""
+    the turn ends.
+
+    `detail` is SlackConfig.trail_detail_for the thread's channel. "full" is all of the
+    above. "brief" keeps the live line and ends it as one line (calls, total time, a
+    failure mark). "quiet" posts nothing and sets no status line; only the reaction
+    ladder moves, stalls included. Below "full" the audit goes to the run log
+    (logs/harness.jsonl) instead of the thread, so it can still be reviewed."""
 
     def __init__(
         self,
@@ -163,8 +169,11 @@ class ToolTrail:
         phrases: StatusPhrases,
         *,
         timed: bool = False,
+        detail: str = "full",
     ) -> None:
         self.listener = listener
+        self.detail = detail
+        self._created = time.monotonic()
         self.identity = identity
         self.thread_ts = thread_ts
         self.msg_ts = msg_ts
@@ -226,7 +235,8 @@ class ToolTrail:
                 identity=self.identity,
             )
             self._stalled_emoji = emoji
-            await self.listener._set_thread_status(self.thread_ts, status, identity=self.identity)
+            if self.detail != "quiet":
+                await self.listener._set_thread_status(self.thread_ts, status, identity=self.identity)
         except asyncio.CancelledError:
             pass
 
@@ -252,6 +262,8 @@ class ToolTrail:
         line = (f"{self.phrases.working_text(self.count)} — `{label}`"
                 + (f" `{preview}`" if preview else ""))
         await self._reset_stall()
+        if self.detail == "quiet":
+            return
         await self.listener._set_thread_status(
             self.thread_ts, self.phrases.tool_text(label), identity=self.identity,
         )
@@ -306,11 +318,56 @@ class ToolTrail:
             for took, failed in zip(self.durations, self.failed)
         ]
 
+    def _brief_line(self, ok: bool) -> str:
+        p = self.phrases
+        icon, outcome = ("🛠", "") if ok else ("⚠️", p.ended_failed)
+        line = (f"{icon} {p.tools_used_text(self.count)}{outcome}"
+                f" · {format_duration(time.monotonic() - self._created, p)}")
+        if any(self.failed):
+            line += f" · {p.error}"
+        note = skill_only_note(self.calls, p)
+        return f"{line}\n{note}" if note else line
+
+    def _log_audit(self, ok: bool) -> None:
+        """The audit the thread does not show, as one run-log line. Never fails the
+        turn: losing it is logged by the writer itself."""
+        from ..process.orchestrator import append_run_log
+
+        entry = {
+            "agent": "mention-trail", "detail": self.detail, "identity": self.identity,
+            "thread_ts": self.thread_ts, "status": "ok" if ok else "failed",
+            "seconds": round(time.monotonic() - self._created, 1),
+            "calls": [
+                {"tool": label, "input": tool_input,
+                 **({"seconds": round(took, 1)} if took is not None else {}),
+                 **({"error": True} if failed else {})}
+                for (label, tool_input), took, failed in zip(self.calls, self.durations, self.failed)
+            ],
+        }
+        try:
+            append_run_log(self.listener.harness, entry)
+        except Exception as exc:  # noqa: BLE001 — the audit copy must not cost the turn
+            log = getattr(self.listener.harness, "log", None)
+            if log:
+                log(f"could not queue the trail audit for {self.thread_ts}: {exc!r}")
+
     async def finish(self, ok: bool) -> None:
         self._finished = True
         self._in_flight.clear()
         self._disarm_stall_timers()
-        if self.ts is None or self.count == 0:
+        if self.count == 0:
+            return
+        if self.detail != "full":
+            self._log_audit(ok)
+            if self.detail == "quiet" or self.ts is None:
+                return
+            web = self.listener._web_for(self.identity)
+            if web:
+                with contextlib.suppress(Exception):
+                    await slack_call(web, "chat_update", channel=thread_channel(self.listener, self.thread_ts),
+                                     ts=self.ts, text=self._brief_line(ok))
+            return
+        if self.ts is None:
             return
         # The final message becomes the in-thread audit — which tools ran, in order,
         # with their full arguments. Outputs never leave the agent process.

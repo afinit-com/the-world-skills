@@ -823,6 +823,9 @@ class Agent:
             raise ValueError(f"{self.name}: at most one primary button")
 
 
+TRAIL_DETAILS = ("full", "brief", "quiet")
+
+
 @dataclass
 class SlackConfig:
     """All values resolved from env at startup — tokens never live in code/repo.
@@ -918,6 +921,49 @@ class SlackConfig:
     # resolved, and what went wrong. None, the default, posts nothing; the same lines
     # are in the log either way. The bot must be in that channel.
     sync_log_channel_env: str | None = None
+    # How much of a mention turn's tool trail is posted in the thread:
+    #   "full"  the live "working" line, then the audit: every call with its arguments.
+    #   "brief" the live line, then one closing line: how many calls, how long, and
+    #           whether it failed. No arguments.
+    #   "quiet" no trail message and no status line: only the reaction emoji, the way
+    #           a person would work. A stall still swaps the reaction.
+    # Approval cards and failure notices are posted at every level. Below "full" the
+    # audit the thread no longer shows is written to logs/harness.jsonl instead, so a
+    # maintainer can still read how the agent worked.
+    trail_detail: str = "full"
+    # Per-channel override: the name of an env var holding comma-separated
+    # CHANNEL=level pairs, e.g. "C0123ABCD=brief,C0456EFGH=quiet". A channel not listed
+    # gets trail_detail. Configured like guest_channels_env, since the channels it is
+    # for are usually the guest channels.
+    trail_detail_env: str | None = None
+
+    @property
+    def trail_details(self) -> dict[str, str]:
+        """Channel -> level from trail_detail_env. An entry with an unknown level is
+        left out here and named by trail_detail_problems()."""
+        raw = os.environ.get(self.trail_detail_env, "") if self.trail_detail_env else ""
+        pairs = (part.split("=", 1) for part in raw.split(",") if "=" in part)
+        return {c.strip(): v.strip() for c, v in pairs
+                if c.strip() and v.strip() in TRAIL_DETAILS}
+
+    def trail_detail_for(self, channel: str | None) -> str:
+        level = self.trail_details.get(channel or "", self.trail_detail)
+        return level if level in TRAIL_DETAILS else "full"
+
+    def trail_detail_problems(self) -> list[str]:
+        """Settings that cannot take effect, so the operator hears about them instead of
+        the trail quietly falling back to "full"."""
+        problems = []
+        if self.trail_detail not in TRAIL_DETAILS:
+            problems.append(f"trail_detail {self.trail_detail!r} is not one of "
+                            f"{', '.join(TRAIL_DETAILS)}; using full")
+        raw = os.environ.get(self.trail_detail_env, "") if self.trail_detail_env else ""
+        for part in (p.strip() for p in raw.split(",") if p.strip()):
+            channel, _, level = part.partition("=")
+            if not channel.strip() or level.strip() not in TRAIL_DETAILS:
+                problems.append(f"{self.trail_detail_env}: {part!r} is not CHANNEL=full|brief|quiet; "
+                                "ignored")
+        return problems
 
     @property
     def bot_token(self) -> str | None:
