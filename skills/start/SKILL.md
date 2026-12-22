@@ -419,6 +419,16 @@ silence as a broken bot. Ask whether the harness's channel is its own. If it is,
 `SlackConfig(respond_to_channel_messages=True)`: a plain message there goes to the main
 persona, which answers in a thread. Relay channels, bots, and edits still need a mention.
 
+Once the bot has answered in a thread, it answers every later message there, two people
+talking to each other included. If several people share the channel, offer
+`SlackConfig(judge_thread_followups=True)`. In a thread the bot is part of, a message
+that mentions only someone else is then ignored, and one that mentions nobody goes to a
+small model call (`followup_judge_model`, default `haiku`) that decides between a reply
+and silence. When it is unsure or fails it stays silent, and an @-mention is always
+answered. Each judged message costs one short run, counted under `followup-judge` in
+`STATUS.md`. With `respond_to_channel_messages` on too, a plain message still opens a
+thread, and the judge decides about what follows in it.
+
 Create the app with the Slack CLI rather than by hand. Write `slack-app/slack-apps.json`
 (prefix, description, `team` — the workspace ID from `slack auth list` — and one entry for
 the main persona with its key, display name, and the bot- and app-token variable names

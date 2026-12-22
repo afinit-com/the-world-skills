@@ -9,6 +9,7 @@ the whole public surface (world.harness imports only it), composed from its sibl
   post.py       PostingMixin — post/_react/_set_thread_status, all best-effort
   approvals.py  ApprovalMixin — approve/deny buttons and their click gate
   mentions.py   MentionMixin — the one-shot mention responder + announce_task
+  followup.py   FollowupMixin — the opt-in judge for unmentioned thread follow-ups
 
 This package may import world.process (a mention turn spawns an agent). The reverse
 never happens: findings reach Slack through world.bridge, which the orchestrator
@@ -73,6 +74,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 
 from .approvals import ApprovalMixin
 from .as_human import normalize_message
+from .followup import ADDRESS_RE, FollowupMixin
 from .mentions import MentionMixin
 from .post import PostingMixin, remember_channel, thread_approval_phrases
 from .rules import (  # noqa: F401 — APPROVAL_MARKER re-exported
@@ -89,7 +91,7 @@ MENTION_RE = re.compile(r"<@(U[A-Z0-9]+)>")
 MAX_BOT_HOPS = 4  # caps bot-to-bot handoffs per thread until a human speaks again
 
 
-class SlackListener(PostingMixin, ApprovalMixin, MentionMixin):
+class SlackListener(PostingMixin, ApprovalMixin, MentionMixin, FollowupMixin):
     def __init__(self, harness: "Harness", state: dict, save_state_cb) -> None:
         self.harness = harness
         self.state = state
@@ -112,6 +114,9 @@ class SlackListener(PostingMixin, ApprovalMixin, MentionMixin):
             }
         self.user_to_identity: dict[str, str] = {}
         self._seen_msg_ts: dict[str, float] = {}
+        # Follow-ups the judge has, or had (_dispatch_followup). Apart from _seen_msg_ts
+        # so that a verdict never blocks a mention.
+        self._judged_msg_ts: dict[str, float] = {}
         # msg ts -> guest channel, for a mention that arrived there (channel_of).
         self._guest_ts: dict[str, str] = {}
 
@@ -143,6 +148,9 @@ class SlackListener(PostingMixin, ApprovalMixin, MentionMixin):
             await self._join_channel(guest)
         for problem in self.harness.slack.trail_detail_problems():
             self.harness.log(f"slack: {problem}")
+        if self.harness.slack.judge_thread_followups and self.harness.slack.escalate_to:
+            self.harness.log("slack: judge_thread_followups has no effect while "
+                             "escalate_human_mentions hands people to the co-approver")
         for key, ident in self.identities.items():
             if key == main_key:
                 continue
@@ -307,8 +315,16 @@ class SlackListener(PostingMixin, ApprovalMixin, MentionMixin):
     ) -> None:
         """Human-authored message in the dedicated channel: a fresh @mention or a
         follow-up in a thread we track. A person speaking resets the bot-to-bot hop
-        counter — the harness's full attention, every time."""
+        counter — the harness's full attention, every time. With
+        SlackConfig.judge_thread_followups, a follow-up that does not mention us goes
+        through _dispatch_followup instead."""
         threads = self.state["threads"]
+        slack = self.harness.slack
+        if (getattr(slack, "judge_thread_followups", False) and not slack.escalate_to
+                and etype != "app_mention" and thread_ts in threads
+                and not mentioned and not self._addresses_us(text)):
+            await self._dispatch_followup(thread_ts, text, event, msg_ts)
+            return
         if thread_ts in threads:
             threads[thread_ts].pop("bot_hops", None)
             threads[thread_ts].pop("hop_limit_notified", None)
@@ -337,6 +353,43 @@ class SlackListener(PostingMixin, ApprovalMixin, MentionMixin):
         # else: this delivery is not actionable (a plain channel message in a thread
         # we don't follow). Leave msg_ts unmarked — its app_mention sibling may still
         # be in flight, and it is the one that matters.
+
+    async def _dispatch_followup(
+        self, thread_ts: str, text: str, event: dict, msg_ts: str
+    ) -> None:
+        """A person's message in a tracked thread that mentions none of our identities,
+        with SlackConfig.judge_thread_followups on.
+
+        The judge takes seconds, so the message is claimed before the first await and a
+        retry finds the claim. The claim is not _mark_handled: that would also drop an
+        app_mention for the same ts, and a real mention must never be lost. Such a mention
+        is dispatched at once, and the verdict is dropped when it comes back."""
+        now = time.monotonic()
+        if msg_ts in self._judged_msg_ts:
+            return
+        self._judged_msg_ts = {
+            k: v for k, v in self._judged_msg_ts.items() if now - v < SEEN_TS_TTL_S
+        } | {msg_ts: now}
+
+        meta = self.state["threads"][thread_ts]
+        spoken = [k for k in ("bot_hops", "hop_limit_notified", "pending_hop") if k in meta]
+        for key in spoken:  # a person spoke, whatever the verdict (see _dispatch_human)
+            meta.pop(key)
+        if spoken:
+            self.save_state()
+
+        if ADDRESS_RE.search(text):
+            self._log_followup(thread_ts, event, False, "addressed to someone else")
+            return
+        if not await self._judge_followup(thread_ts, event) or self._already_handled(msg_ts):
+            return
+        # Read again: the thread may have been dismissed while the judge ran.
+        meta = self.state["threads"].get(thread_ts)
+        if meta is None:
+            return
+        self._mark_handled(msg_ts)
+        await self._handle_mention(
+            thread_ts, text, event, meta.get("persona") or self.harness.main_persona.key)
 
     def _channel_kind(self, channel: str | None) -> str | None:
         """"home", "guest", "relay", or None for a channel that is none of ours.
