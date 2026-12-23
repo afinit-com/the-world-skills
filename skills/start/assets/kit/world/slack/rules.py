@@ -82,6 +82,31 @@ def clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+# Notes inside the thread history a turn is given, so that a shortened or missing history
+# does not read as the whole one. Both channels use them.
+TRANSCRIPT_UNAVAILABLE = (
+    "(harness note: the thread's history could not be read this time. There may be earlier "
+    "messages; if the answer depends on them, say that you could not read them.)"
+)
+NEWEST_MISSING = (
+    "(harness note: the thread has newer messages after these that were not read.)"
+)
+
+
+def earlier_omitted(count: int | None = None) -> str:
+    """The line above a history that starts partway. `count` is None when unknown."""
+    which = f"{count:,} earlier message{'' if count == 1 else 's'}" if count else "earlier messages"
+    return f"(harness note: {which} in this thread not shown here.)"
+
+
+def clip_message(text: str, limit: int) -> str:
+    """One history message cut to `limit` characters, saying how many are missing. A bare
+    "…" could be the writer's own."""
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}… (harness note: cut here, {len(text) - limit:,} more characters)"
+
+
 def _clip_reply(reply: str) -> str:
     """A reply cut to REPLY_CHARS, ending in how many characters are missing. A code
     block the cut leaves open is closed, so the note does not render as code."""
@@ -188,7 +213,10 @@ def slack_mrkdwn(text: str) -> str:
 # Thread rules shared by single- and multi-persona harnesses.
 RULES_TEMPLATE = """
 You are {persona_flavor}{voice}
-You are answering inside a single Slack thread that IS this task's full context.
+You are answering inside a single Slack thread. Its recent messages are below. A
+"harness note" there marks messages left out, a message cut short, or a history
+that could not be read: you are not seeing all of it then, so say what is missing
+instead of guessing what it said.
 You have NO built-in tools — no Read, no Write, no Bash, no Grep. Everything you
 can do is in your tool list, and each tool is already scoped to exactly the paths
 it may touch. Pass paths to them relative to the harness root, exactly as you were

@@ -67,7 +67,10 @@ from ..slack.post import thread_approval_phrases
 from ..slack.rules import (
     LAST_HOP_NOTE_UNATTENDED,
     SKILL_RULE,
+    TRANSCRIPT_UNAVAILABLE,
     clip,
+    clip_message,
+    earlier_omitted,
     pre_approved_clause,
     split_approval_request,
 )
@@ -82,6 +85,7 @@ if TYPE_CHECKING:
 DISCORD_LIMIT = 2000          # Discord rejects message content over 2000 characters
 TRANSCRIPT_TURNS = 15
 TRANSCRIPT_CHARS = 400
+HISTORY_LIMIT = 30  # messages asked for; more than TRANSCRIPT_TURNS, since empty ones are skipped
 MAX_HOPS = 4  # handoffs per thread until a human speaks again (Slack's MAX_BOT_HOPS)
 APPROVE_ID = "world_approve"
 DENY_ID = "world_deny"
@@ -163,8 +167,11 @@ class Transport(Protocol):
 
 DISCORD_RULES = """
 You are {persona_flavor}{voice}
-You are answering inside a single Discord thread that IS this conversation's full
-context. You have NO built-in tools — no Read, no Write, no Bash. Everything you can do
+You are answering inside a single Discord thread. Its recent messages are below. A
+"harness note" there marks messages left out, a message cut short, or a history that
+could not be read: you are not seeing all of it then, so say what is missing instead of
+guessing what it said.
+You have NO built-in tools — no Read, no Write, no Bash. Everything you can do
 is in your tool list, each one already scoped to what it may touch.
 Rules (non-negotiable):
 - Investigation, diagnosis, and proposals are free. Any real side-effect (posting
@@ -392,15 +399,22 @@ class DiscordGateway:
 
     async def _transcript(self, thread_id: str, exclude_id: str) -> str:
         try:
-            history = await self._transport.history(thread_id, max(TRANSCRIPT_TURNS, 30))
-        except Exception:  # noqa: BLE001 — context seed only, never fatal
-            return ""
+            history = await self._transport.history(thread_id, HISTORY_LIMIT)
+        except Exception as exc:  # noqa: BLE001 — context seed only, never fatal
+            self.harness.log(f"could not read discord thread {thread_id}: {exc!r}")
+            return TRANSCRIPT_UNAVAILABLE
         me = self.harness.main_persona.key
         lines = [
-            f"[{me if h.is_self else h.author_id}] {h.content.strip()[:TRANSCRIPT_CHARS]}"
+            f"[{me if h.is_self else h.author_id}] "
+            f"{clip_message(h.content.strip(), TRANSCRIPT_CHARS)}"
             for h in history if h.content.strip()
         ]
-        return "\n".join(lines[-TRANSCRIPT_TURNS:])
+        shown = lines[-TRANSCRIPT_TURNS:]
+        # The transport returns the newest messages. A full page means there may be older
+        # ones it did not return, so no count is given.
+        if len(lines) > TRANSCRIPT_TURNS or len(history) >= HISTORY_LIMIT:
+            shown.insert(0, earlier_omitted())
+        return "\n".join(shown)
 
     def _approver_label(self) -> str:
         approver = self.config.approver
