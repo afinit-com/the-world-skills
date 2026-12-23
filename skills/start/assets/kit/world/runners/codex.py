@@ -236,20 +236,21 @@ class CodexRunner:
             for name, arguments in events.tool_calls:
                 await on_tool(name, arguments)
         error_text = "\n".join(events.errors + malformed + [stderr.decode(errors="replace")]).strip()
-        combined = "\n".join(filter(None, [events.text, error_text]))
+        # Only the error output is cut. The reply stays whole: each reader makes its own cut.
+        combined = "\n".join(filter(None, [events.text, error_text[-4000:]]))
         duration = time.time() - started
         usage = events.usage
         # Codex input includes cached tokens; WORLD's shared counter is fresh input.
         normalized_usage = normalize_usage(usage)
-        if any(mark in combined.lower() for mark in RATE_LIMIT_MARKERS):
-            status = "rate_limited"
-        elif process.returncode != 0 or events.errors or not events.text:
-            status = "error"
+        if process.returncode != 0 or events.errors or not events.text:
+            # Read off the error output of a failed run only: a reply may mention a 429.
+            limited = any(mark in error_text.lower() for mark in RATE_LIMIT_MARKERS)
+            status = "rate_limited" if limited else "error"
         else:
             status = "ok"
         return RunResult(
             status=status,
-            result_text=combined[-4000:],
+            result_text=combined,
             provider="codex",
             duration_s=duration,
             permission_denials=tuple(events.permission_denials),

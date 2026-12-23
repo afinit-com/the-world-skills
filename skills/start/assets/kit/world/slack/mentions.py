@@ -21,7 +21,13 @@ from .as_human import normalize_message, safe_text
 from .blocks import context as context_block
 from .blocks import divider, fields, header, quiet_broadcasts, section, text_blocks
 from .post import note_guest_thread, thread_approval_phrases, thread_channel
-from .rules import RULES_TEMPLATE, pre_approved_clause, slack_mrkdwn, split_approval_request
+from .rules import (
+    RULES_TEMPLATE,
+    clip,
+    pre_approved_clause,
+    slack_mrkdwn,
+    split_approval_request,
+)
 from .run_footer import footer_context, run_fields
 from .ui import EMOJI_DONE, EMOJI_ERROR, EMOJI_QUEUED, EMOJI_WORKING, ToolTrail
 from ..context import current_asker, set_current_asker
@@ -859,7 +865,7 @@ class MentionMixin:
         if turn.failed:
             await self.post(
                 phrases.turn_failed.format(status=turn.result.status)
-                + redact(turn.result.result_text)[:300],
+                + clip(redact(turn.result.result_text), 300),
                 identity=identity, thread_ts=thread_ts,
                 context=self._footer(run_fields(turn.result)),
             )
@@ -997,7 +1003,7 @@ class MentionMixin:
         if turn.failed:
             await self.post(
                 phrases.relay_failed.format(status=turn.result.status)
-                + redact(turn.result.result_text)[:300],
+                + clip(redact(turn.result.result_text), 300),
                 identity=identity,
             )
             return

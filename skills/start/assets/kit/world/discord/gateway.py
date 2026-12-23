@@ -67,6 +67,7 @@ from ..slack.post import thread_approval_phrases
 from ..slack.rules import (
     LAST_HOP_NOTE_UNATTENDED,
     SKILL_RULE,
+    clip,
     pre_approved_clause,
     split_approval_request,
 )
@@ -554,7 +555,7 @@ class DiscordGateway:
             phrases = self.harness.status_phrases_for(identity, language=language)
             await self.post(
                 phrases.turn_failed.format(status=result.status)
-                + redact(result.result_text)[:300],
+                + clip(redact(result.result_text), 300),
                 identity=identity, thread_ts=thread_id,
             )
             return
@@ -668,15 +669,16 @@ class DiscordGateway:
         ph = thread_approval_phrases(self, language=language)
         _hash, files = approval_scope.fingerprint(self.thread_worktree(thread_id))
         scope_line = approval_scope.describe(files, ph)
+        summary = clip(summary, 1500)  # before the file list, which must stay visible
         if scope_line:
             summary = f"{summary}\n{scope_line}"
         approver = self.config.approver
         text = ph.request_fallback.format(
             mention=f"<@{approver}> " if approver else "",
-            name=self.harness.main_persona.display, summary=summary[:1500],
+            name=self.harness.main_persona.display, summary=summary,
         )
         mid = await self._transport.send(
-            thread_id, text[:DISCORD_LIMIT],
+            thread_id, clip(text, DISCORD_LIMIT),
             buttons=[(APPROVE_ID, ph.approve_button, "success"),
                      (DENY_ID, ph.reject_button, "danger")],
         )

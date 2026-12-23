@@ -159,6 +159,10 @@ def _build_options(
     )
 
 
+class _RateLimitedStreamError(Exception):
+    """The stream raised after it had reported a rate limit."""
+
+
 async def _consume_stream(
     prompt: str,
     options: ClaudeAgentOptions,
@@ -171,29 +175,40 @@ async def _consume_stream(
     # call it answers by id; the callback gets the position.
     open_calls: dict[str, int] = {}
     started = 0
-    async for message in query(prompt=prompt, options=options):
-        if isinstance(message, AssistantMessage):
-            if message.error == "rate_limit":
-                saw_rate_limit = True
-            if on_tool:
-                for block in message.content:
-                    if isinstance(block, ToolUseBlock):
-                        block_id = getattr(block, "id", None)
-                        if block_id:
-                            open_calls[block_id] = started
-                        started += 1
-                        await on_tool(block.name, block.input or {})
-        elif isinstance(message, UserMessage) and on_tool_done:
-            # A tool's result comes back as a user message holding ToolResultBlocks.
-            blocks = message.content if isinstance(message.content, list) else []
-            for block in blocks:
-                if isinstance(block, ToolResultBlock):
-                    number = open_calls.pop(block.tool_use_id, None)
-                    if number is not None:
-                        await on_tool_done(number, not block.is_error)
-        if isinstance(message, ResultMessage):
-            result_msg = message
+    try:
+        async for message in query(prompt=prompt, options=options):
+            if isinstance(message, AssistantMessage):
+                if message.error == "rate_limit":
+                    saw_rate_limit = True
+                if on_tool:
+                    for block in message.content:
+                        if isinstance(block, ToolUseBlock):
+                            block_id = getattr(block, "id", None)
+                            if block_id:
+                                open_calls[block_id] = started
+                            started += 1
+                            await on_tool(block.name, block.input or {})
+            elif isinstance(message, UserMessage) and on_tool_done:
+                # A tool's result comes back as a user message holding ToolResultBlocks.
+                blocks = message.content if isinstance(message.content, list) else []
+                for block in blocks:
+                    if isinstance(block, ToolResultBlock):
+                        number = open_calls.pop(block.tool_use_id, None)
+                        if number is not None:
+                            await on_tool_done(number, not block.is_error)
+            if isinstance(message, ResultMessage):
+                result_msg = message
+    except Exception as exc:
+        if saw_rate_limit:
+            raise _RateLimitedStreamError(str(exc)) from exc
+        raise
     return result_msg, saw_rate_limit
+
+
+def _names_rate_limit(text: str) -> bool:
+    """Whether a failed run's error text names a rate limit. Never for a successful
+    reply: an answer may mention a 429 without having hit one."""
+    return any(marker in text.lower() for marker in RATE_LIMIT_MARKERS)
 
 
 class ClaudeRunner:
@@ -237,11 +252,8 @@ class ClaudeRunner:
             raise
         except Exception as exc:  # SDK streams can raise bare Exception
             text = str(exc)
-            status = (
-                "rate_limited"
-                if any(marker in text.lower() for marker in RATE_LIMIT_MARKERS)
-                else "error"
-            )
+            limited = isinstance(exc, _RateLimitedStreamError) or _names_rate_limit(text)
+            status = "rate_limited" if limited else "error"
             return RunResult(
                 status=status, result_text=text[-2000:], duration_s=time.time() - started
             )
@@ -249,22 +261,21 @@ class ClaudeRunner:
         duration = time.time() - started
         text = (result_msg.result or "") if result_msg else ""
         usage = _usage_fields(result_msg)
-        if saw_rate_limit or any(marker in text.lower() for marker in RATE_LIMIT_MARKERS):
+        failed = result_msg is None or result_msg.is_error
+        errors = "; ".join(result_msg.errors or []) if result_msg else "no ResultMessage"
+        if saw_rate_limit or (failed and _names_rate_limit(f"{text}\n{errors}")):
             return RunResult(
-                status="rate_limited", result_text=text[-2000:], duration_s=duration, **usage
+                status="rate_limited", result_text=text or errors[-2000:],
+                duration_s=duration, **usage,
             )
-        if result_msg is None or result_msg.is_error:
-            errors = "; ".join(result_msg.errors or []) if result_msg else "no ResultMessage"
+        if failed:
             return RunResult(
-                status="error",
-                result_text=(text or errors)[-2000:],
-                duration_s=duration,
-                **usage,
+                status="error", result_text=text or errors[-2000:], duration_s=duration, **usage
             )
         denials = tuple(_fmt_denial(item) for item in (result_msg.permission_denials or []))
         return RunResult(
             status="ok",
-            result_text=text[:4000],
+            result_text=text,  # whole: each reader makes its own cut
             duration_s=duration,
             permission_denials=denials,
             **usage,

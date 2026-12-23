@@ -16,6 +16,12 @@ from ..types import MESSAGE_FORMAT
 
 APPROVAL_MARKER = "APPROVAL_REQUEST:"
 
+# The most of one reply a thread shows. No platform sets this: post() already splits a
+# long text over several messages. It stops a runaway reply from flooding the thread.
+REPLY_CHARS = 12_000
+# The most of the requested action an approval card shows (one Slack section).
+SUMMARY_CHARS = 3000
+
 # Rendered into RULES_TEMPLATE when a harness declares Harness.pre_approved_tools.
 # It sits inside the "non-negotiable" block on purpose: a carve-out stated anywhere
 # weaker loses to the prohibition above it.
@@ -71,6 +77,21 @@ LAST_HOP_NOTE_UNATTENDED = (
 _SUBSTANTIVE = re.compile(r"\w", re.UNICODE)
 
 
+def clip(text: str, limit: int) -> str:
+    """`text`, or its first `limit` characters ending in "…" when there is more."""
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _clip_reply(reply: str) -> str:
+    """A reply cut to REPLY_CHARS, ending in how many characters are missing. A code
+    block the cut leaves open is closed, so the note does not render as code."""
+    if len(reply) <= REPLY_CHARS:
+        return reply
+    kept = reply[: REPLY_CHARS - 40].rstrip()  # room for the fence and the note
+    fence = "\n```" if kept.count("```") % 2 else ""
+    return f"{kept}{fence}\n\n… (+{len(reply) - len(kept):,} chars)"
+
+
 def split_approval_request(reply: str) -> tuple[str, str | None]:
     """Cut a turn's raw text at APPROVAL_MARKER into (reply, approval_summary).
 
@@ -84,16 +105,18 @@ def split_approval_request(reply: str) -> tuple[str, str | None]:
     asks a human to decide on nothing (found live: `APPROVAL_REQUEST: ...`)`
     put an empty 🔐 approval button under a question that had already been answered). Those
     drop back to None, and the text before the marker posts as an ordinary reply."""
+    # Lengths are capped only after the split, so a long reply cannot lose its marker.
     if APPROVAL_MARKER not in reply:
-        return reply, None
+        return _clip_reply(reply), None
     before, _, after = reply.partition(APPROVAL_MARKER)
+    before = _clip_reply(before.strip())
     lines = after.strip().splitlines()
     if not lines:
-        return before.strip(), "(승인 요청)"  # bare marker: real, just unlabeled
+        return before, "(승인 요청)"  # bare marker: real, just unlabeled
     summary = lines[0].strip()
     if not _SUBSTANTIVE.search(summary):
-        return before.strip(), None          # garbled/placeholder marker — not a request
-    return before.strip(), summary
+        return before, None                  # garbled/placeholder marker — not a request
+    return before, clip(summary, SUMMARY_CHARS)
 
 
 # --- Slack-native formatting (code-enforced, not a prompt rule) -----------------
