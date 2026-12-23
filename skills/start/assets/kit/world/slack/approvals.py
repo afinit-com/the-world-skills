@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 from .approval_text import decision_from_text, relay_decision
 from .blocks import text_blocks
 from .post import slack_call, thread_approval_phrases, thread_channel, thread_language
-from .rules import LAST_HOP_NOTE
+from .rules import LAST_HOP_NOTE, decision_note
 from ..process import approval_scope
 from ..process.ledger import LedgerFabricationError, append_ledger
 from ..types import ApprovalPhrases
@@ -298,7 +298,9 @@ class ApprovalMixin:
         # requester to resume and no grant, so its write tool stays refused — it can only
         # reply, which is exactly the intended behavior.
         resume_persona = (here[0].get("requester") if approved else None) or meta.get("persona")
+        # An approval answers the oldest ask; a denial closed all of them.
         await self._handle_mention(thread_ts, text, event, resume_persona,
+                                   note=decision_note(approved, here[:1] if approved else here),
                                    language=language or None)
         return True
 
@@ -820,4 +822,5 @@ class ApprovalMixin:
             # origin persona replies, as before.
             resume = (requester if approved else None) or meta.get("persona")
             await self._handle_mention(thread_ts, note, {"ts": "", "user": clicker}, resume,
+                                       note=decision_note(approved, [entry]),
                                        language=language or None)

@@ -736,7 +736,7 @@ class MentionMixin:
             # and grabbed its own).
             parts.append(f"원본 채널({origin_channel})의 대화 (실제 화자 ID 포함):\n{origin_transcript}")
         if note:
-            # A one-line harness notice about THIS turn (today only rules.LAST_HOP_NOTE),
+            # A harness notice about THIS turn (rules.LAST_HOP_NOTE, rules.decision_note),
             # next to the message it qualifies.
             parts.append(note)
         parts.append(f"방금 온 메시지:\n{text}")

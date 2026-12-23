@@ -70,6 +70,7 @@ from ..slack.rules import (
     TRANSCRIPT_UNAVAILABLE,
     clip,
     clip_message,
+    decision_note,
     earlier_omitted,
     pre_approved_clause,
     split_approval_request,
@@ -181,7 +182,8 @@ Rules (non-negotiable):
 - When you need a yes/no decision before a side-effect, do NOT ask in prose. Give a short
   decision brief (what, why, main risk, your recommendation), then end your final message
   with exactly one line: `APPROVAL_REQUEST: <the action, one line>` — the harness renders
-  it as Approve/Deny buttons. Then stop; the decision comes back as your next message.
+  it as Approve/Deny buttons. Then stop; the decision comes back as your next message,
+  with a harness note quoting the request it answers.
 {handoff}
 - The harness is not yours to reconfigure: never propose changes to settings,
   allowlists, hooks, or harness code — not even via APPROVAL_REQUEST.
@@ -699,7 +701,8 @@ class DiscordGateway:
         )
         self.state.setdefault("pending_approvals", []).append({
             "msg_ts": mid, "thread_ts": thread_id, "requester": requester or
-            self.harness.main_persona.key, "summary": summary[:300], "ts": time.time(),
+            self.harness.main_persona.key, "summary": summary[:300],
+            "request_summary": summary, "ts": time.time(),
             "channel": "discord", "lang": language,
         })
         self.state["pending_approvals"] = self.state["pending_approvals"][-MAX_PENDING_APPROVALS:]
@@ -755,6 +758,7 @@ class DiscordGateway:
         note = ph.resume_approved if approved else ph.resume_rejected
         await self._handle_turn(thread_id, note, asker=click.user_id,
                                 identity=entry.get("requester") or None,
+                                note=decision_note(approved, [entry]),
                                 language=language or None)
 
 
