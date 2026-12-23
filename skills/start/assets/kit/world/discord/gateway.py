@@ -34,7 +34,7 @@ Shared with Slack rather than re-implemented (the channel-neutral parts):
   run_agent_oneshot, record_result_usage, pending_approvals_snippet,
   split_approval_request, pre_approved_clause, make_approval_gated, format_run_footer,
   ApprovalPhrases, and — verbatim, borrowed as functions — ApprovalMixin's grant
-  bookkeeping (thread_approved with its worktree-hash pin, consume_thread_approval,
+  bookkeeping (_open_grant and thread_approved with the worktree-hash pin, consume_thread_approval,
   last_refusal, thread_worktree, _record_decision). Grants live in the same
   state["approved_threads"] / state["pending_approvals"] shapes, keyed by Discord thread id.
 
@@ -198,6 +198,7 @@ class DiscordGateway:
     # on every decision) cannot drift between the two channels.
     _refusals = _Grants._refusals
     thread_worktree = _Grants.thread_worktree
+    _open_grant = _Grants._open_grant
     thread_approved = _Grants.thread_approved
     last_refusal = _Grants.last_refusal
     consume_thread_approval = _Grants.consume_thread_approval
@@ -724,15 +725,10 @@ class DiscordGateway:
         await click.resolve(
             (ph.resolved_approved if approved else ph.resolved_rejected).format(who=click.user_id)
         )
-        grants = self.state.setdefault("approved_threads", {})
         if approved:
-            scope_hash, scope_files = approval_scope.fingerprint(self.thread_worktree(thread_id))
-            grants[thread_id] = {
-                "by": click.user_id, "at": time.time(), "summary": entry.get("summary", "")[:300],
-                "scope_hash": scope_hash, "scope_files": scope_files[:50],
-            }
+            self._open_grant(thread_id, click.user_id, entry)
         else:
-            grants.pop(thread_id, None)
+            self.state.get("approved_threads", {}).pop(thread_id, None)
         self.save_state()
         await self._record_decision(thread_id, {
             "kind": "button", "decision": "approved" if approved else "denied",
