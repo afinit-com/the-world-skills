@@ -29,6 +29,12 @@ which cannot set headers. The Host must be `127.0.0.1` or `localhost`. CORS answ
 - `GET /snapshot`: `personas` (key, display, main, portrait as a URL or data URI),
   `pending_approvals`, `recent` events and `last_event_id`. An ask's `summary` is the
   text on its Slack card, including the files it covers.
+- `POST /say` `{"text", "thread_ts"?, "to"?}`: talk to the bots. Returns `202`
+  `{"ts", "thread_ts", "to"}` at once; the answer arrives as a `say` event. `to` is a
+  persona key (default: the thread's owner, else the main persona); omit `thread_ts` to
+  start a new thread. An error is `{"error"}`: `400` names what to fix (a thread in a guest
+  channel included), `502` means Slack did not take the message, `503` that Slack is not
+  connected.
 - `GET /events`: Server-Sent Events. Resume with `Last-Event-ID` or `?since=<id>`. A
   window that falls 100 events behind is disconnected and should reconnect with `since`.
 
@@ -37,7 +43,7 @@ which cannot set headers. The Host must be `127.0.0.1` or `localhost`. CORS answ
 | `type` | When | Fields |
 |---|---|---|
 | `say` | something was posted in the home channel | `persona`, `display`, `text`, `ts`, `thread_ts` |
-| `human` | a person talked to the bots | `user`, `me` (is the approver), `to`, `text`, `ts`, `thread_ts` |
+| `human` | a person talked to the bots | `user`, `me` (is the approver), `to`, `text`, `ts`, `thread_ts`, `via` (`desktop` when typed in the window) |
 | `working` | a persona's turn used a tool | `persona`, `tool`, `count`, `thread_ts` |
 | `idle` | that turn ended | `persona`, `ok`, `thread_ts` |
 | `approvals` | an ask was added or answered | `pending` (the whole list; replace, don't patch) |
@@ -54,3 +60,21 @@ Editing a message sends no event. `persona` is `main` for a post in the app's ow
 Guest and relay channels belong to other people, so what is said there is not sent to the
 window. An ask raised in a guest channel is in `pending_approvals`, since it waits for the
 same approver.
+
+## Who the window speaks as
+
+The primary approver (`APPROVER_SLACK_ID`): only the user running the harness can read the
+token in `desktop.json`, and that ID is the person the harness knows. A message from the
+window follows the same rules as that person's mention in the home channel. It resets the
+thread's bot-hop budget, and with `escalate_human_mentions` on it is passed to the
+co-approver bot. It never counts as the driver or a guest bot. With no approver set, or one
+that is also listed as the driver or a guest bot, the message is answered and attributed to
+nobody (`user` is empty, `me` is false).
+
+The message is posted to the home channel as a copy, under `DesktopConfig.mirror_name` (a
+bot token cannot post as the person), and the harness answers it directly. The copy is
+Slack-escaped, so a typed `<@U…>` or `<!here>` stays text, and it carries
+`world_desktop_mirror` metadata. Slack's own delivery of the copy is therefore never
+answered a second time, even when it names another persona.
+
+"승인" or "approve" typed as a message decides nothing.

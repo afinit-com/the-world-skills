@@ -20,6 +20,7 @@ from ..channels.base import task_card_lines
 from .as_human import normalize_message, safe_text
 from .blocks import context as context_block
 from .blocks import divider, fields, header, quiet_broadcasts, section, text_blocks
+from .desktop_input import desktop_speaker
 from .post import note_guest_thread, thread_approval_phrases, thread_channel
 from .rules import (
     NEWEST_MISSING,
@@ -476,7 +477,8 @@ class MentionMixin:
             raw_user = m.get("user", "?")
             identity = self.user_to_identity.get(raw_user)
             if identity:
-                who = identity
+                # What a person typed in the desktop window is posted by our own bot too.
+                who = desktop_speaker(self.harness, m) or identity
             else:
                 # Foreign bot/human — spell out name AND raw ID together, so the
                 # model can correctly pick "<name>'s real ID is U0A1B2C3D4E" instead

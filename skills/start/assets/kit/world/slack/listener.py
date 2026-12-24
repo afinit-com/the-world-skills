@@ -9,6 +9,7 @@ the whole public surface (world.harness imports only it), composed from its sibl
   post.py       PostingMixin — post/_react/_set_thread_status, all best-effort
   approvals.py  ApprovalMixin — approve/deny buttons and their click gate
   mentions.py   MentionMixin — the one-shot mention responder + announce_task
+  desktop_input.py  DesktopInputMixin — messages typed in the desktop window
 
 This package may import world.process (a mention turn spawns an agent). The reverse
 never happens: findings reach Slack through world.bridge, which the orchestrator
@@ -73,6 +74,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 
 from .approvals import ApprovalMixin
 from .as_human import normalize_message
+from .desktop_input import DesktopInputMixin, is_desktop_mirror
 from .mentions import MentionMixin
 from .post import PostingMixin, remember_channel, thread_approval_phrases
 from .rules import (  # noqa: F401 — APPROVAL_MARKER re-exported
@@ -102,10 +104,11 @@ def publish_human(listener, thread_ts: str, text: str, event: dict, msg_ts: str,
     if event.get("channel", slack.channel) != slack.channel:
         return
     hub.publish("human", dedup=msg_ts, user=author, me=slack.is_approver(author),
-                to=target, text=text, ts=msg_ts, thread_ts=thread_ts)
+                to=target, text=text, ts=msg_ts, thread_ts=thread_ts,
+                **({"via": event["via"]} if event.get("via") else {}))
 
 
-class SlackListener(PostingMixin, ApprovalMixin, MentionMixin):
+class SlackListener(PostingMixin, ApprovalMixin, MentionMixin, DesktopInputMixin):
     def __init__(self, harness: "Harness", state: dict, save_state_cb) -> None:
         self.harness = harness
         self.state = state
@@ -130,6 +133,7 @@ class SlackListener(PostingMixin, ApprovalMixin, MentionMixin):
         self._seen_msg_ts: dict[str, float] = {}
         # msg ts -> guest channel, for a mention that arrived there (channel_of).
         self._guest_ts: dict[str, str] = {}
+        self._desktop_turns: set[asyncio.Task] = set()
 
     @property
     def enabled(self) -> bool:
@@ -506,6 +510,8 @@ class SlackListener(PostingMixin, ApprovalMixin, MentionMixin):
         kind = self._channel_kind(channel)
         if kind is None or etype not in ("app_mention", "message") or event.get("subtype"):
             return
+        if is_desktop_mirror(event):
+            return  # desktop_say already answered it (desktop_input.py)
         is_guest_channel, is_relay_channel = kind == "guest", kind == "relay"
         normalized = normalize_message(self, event)
         if normalized is None:

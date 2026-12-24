@@ -1117,6 +1117,10 @@ class DesktopConfig:
     )
     # Pins the token instead of a fresh one per start. Unset is the safer default.
     token_env: str = "WORLD_DESKTOP_TOKEN"
+    # The name the Slack copy of a message typed in the window is posted under. A bot
+    # token cannot post as the person, so the copy says where it came from instead
+    # (chat:write.customize, already in the kit's Slack manifest).
+    mirror_name: str = "🖥️ 데스크톱"
 
 
 @dataclass

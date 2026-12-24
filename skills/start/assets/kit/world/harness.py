@@ -673,14 +673,15 @@ class Harness:
         self.preflight_mutates()
         self.preflight_announce()
 
-    def _start_desktop(self, state: dict, args, stop: asyncio.Event) -> asyncio.Task | None:
+    def _start_desktop(self, state: dict, args, stop: asyncio.Event,
+                       listener=None) -> asyncio.Task | None:
         """The desktop companion's loopback server, when configured. Not for a dry run or
         a single tick: a window attached to a process about to exit would only see it go."""
         if self.desktop is None or args.dry_run or args.once:
             return None
         from .desktop.server import DesktopServer
 
-        server = DesktopServer(self, state, self.desktop_hub)
+        server = DesktopServer(self, state, self.desktop_hub, listener)
         return asyncio.create_task(server.start(stop))
 
     async def _main_async(self, args) -> None:
@@ -766,7 +767,7 @@ class Harness:
             # degrade: it says "I found no harness.env" instead of implying you meant it.
             f"env={self._env_file.name if self._env_file else 'none'}"
         )
-        desktop_task = self._start_desktop(state, args, stop)
+        desktop_task = self._start_desktop(state, args, stop, listener if use_slack else None)
         scheduler = Scheduler(self, state, listener if use_slack else None)
         # --once means one tick, so the queue is drained explicitly after it rather than
         # by a loop that stop.set() would end before it ever ran a pass.

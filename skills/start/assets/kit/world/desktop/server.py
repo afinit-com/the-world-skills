@@ -3,6 +3,8 @@
     GET /snapshot   who is here (personas + portraits), what awaits approval, recent events
     GET /events     Server-Sent Events, one `data:` line per hub event; `since=<id>` or
                     the Last-Event-ID header replays what the window missed
+    POST /say       {"text", "thread_ts"?, "to"?} — talk to the bots from the window; the
+                    harness answers and Slack gets a copy (world/slack/desktop_input.py)
 
 🔒 Why a token on a loopback port: 127.0.0.1 keeps other machines out, not other
 programs. Any local process, and any web page the user has open (through DNS
@@ -70,8 +72,12 @@ def snapshot(harness: "Harness", state: dict, hub: DesktopHub) -> dict:
 
 
 class DesktopServer:
-    def __init__(self, harness: "Harness", state: dict, hub: DesktopHub) -> None:
+    def __init__(self, harness: "Harness", state: dict, hub: DesktopHub,
+                 listener=None) -> None:
         self.harness = harness
+        # The conversation channel, when it is connected; None means the window can watch
+        # but not talk (poll-only harness, --no-slack, or a channel without desktop_say).
+        self.listener = listener
         self.state = state
         self.hub = hub
         config = harness.desktop
@@ -82,6 +88,7 @@ class DesktopServer:
         self.app = web.Application(middlewares=[self._guard])
         self.app.router.add_get("/snapshot", self._snapshot)
         self.app.router.add_get("/events", self._events)
+        self.app.router.add_post("/say", self._say)
 
     # --- the gate --------------------------------------------------------------
 
@@ -98,7 +105,10 @@ class DesktopServer:
         origin = request.headers.get("Origin")
         if origin and origin in self.allowed_origins:
             response.headers["Access-Control-Allow-Origin"] = origin
-            response.headers["Access-Control-Allow-Headers"] = "Authorization, Last-Event-ID"
+            response.headers["Access-Control-Allow-Headers"] = (
+                "Authorization, Content-Type, Last-Event-ID"
+            )
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST"
             response.headers["Vary"] = "Origin"
 
     @web.middleware
@@ -123,6 +133,37 @@ class DesktopServer:
     async def _snapshot(self, request: web.Request) -> web.Response:
         return web.json_response(snapshot(self.harness, self.state, self.hub),
                                  dumps=lambda o: json.dumps(o, ensure_ascii=False))
+
+    def _channel_call(self, name: str):
+        """The connected channel's desktop method, or None when the window can only watch."""
+        call = getattr(self.listener, name, None)
+        return call if call is not None and self.listener.ready.is_set() else None
+
+    @staticmethod
+    async def _json_body(request: web.Request) -> dict | None:
+        try:
+            body = await request.json()
+        except ValueError:
+            return None
+        return body if isinstance(body, dict) else None
+
+    async def _say(self, request: web.Request) -> web.Response:
+        say = self._channel_call("desktop_say")
+        if say is None:
+            return web.json_response({"error": "slack is not connected"}, status=503)
+        from ..slack.desktop_input import DesktopInputError
+
+        body = await self._json_body(request)
+        if body is None:
+            return web.json_response({"error": "body must be a JSON object"}, status=400)
+        if not all(isinstance(body[k], str) for k in ("text", "thread_ts", "to") if k in body):
+            return web.json_response({"error": "text, thread_ts and to are strings"}, status=400)
+        try:
+            sent = await say(body.get("text", ""), thread_ts=body.get("thread_ts"),
+                             to=body.get("to"))
+        except DesktopInputError as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
+        return web.json_response(sent, status=202)
 
     async def _events(self, request: web.Request) -> web.StreamResponse:
         try:

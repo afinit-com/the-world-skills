@@ -13,8 +13,9 @@ from aiohttp.test_utils import TestClient, TestServer
 from world.desktop import DesktopHub
 from world.desktop.hub import SUBSCRIBER_QUEUE
 from world.desktop.server import DesktopServer
-from world.slack.listener import SlackListener
 from world.slack.blocks import card
+from world.slack.desktop_input import MIRROR_EVENT
+from world.slack.listener import MAX_BOT_HOPS, SlackListener
 from world.slack.ui import ToolTrail
 from world.types import DesktopConfig, Persona, SlackConfig, StatusPhrases
 
@@ -374,6 +375,186 @@ class HumanEventTests(SlackCase):
         await self.deliver(obj, channel=GUEST, user=PERSON, text=f"<@{OURS}> 봐줘", ts="8.1")
         obj._handle_mention.assert_awaited_once()
         self.assertEqual(self.events(obj, "human"), [])
+
+
+
+class HttpCase(SlackCase):
+    """The window's requests over a real loopback socket, into a real listener."""
+
+    async def connect(self, obj) -> TestClient:
+        server = DesktopServer(obj.harness, obj.state, obj.harness.desktop_hub, obj)
+        server.token = TOKEN
+        client = TestClient(TestServer(server.app, host="127.0.0.1"),
+                            headers={"Authorization": f"Bearer {TOKEN}"})
+        await client.start_server()
+        self.addAsyncCleanup(client.close)
+        return client
+
+    async def post(self, client, path: str, body: dict) -> tuple[int, dict]:
+        resp = await client.post(path, json=body)
+        return resp.status, await resp.json()
+
+    @staticmethod
+    async def settle(obj) -> None:
+        while obj._desktop_turns:
+            await asyncio.gather(*obj._desktop_turns)
+
+
+class SayTests(HttpCase):
+    THREAD = "1791768800.000100"
+
+    def talking(self, **config):
+        obj = self.listener(**config)
+        obj.state["threads"][self.THREAD] = {"persona": "duri"}
+        obj._handle_mention = AsyncMock()
+        return obj
+
+    async def test_the_copy_is_escaped_labelled_and_answered_once(self):
+        obj = self.talking()
+        client = await self.connect(obj)
+        status, sent = await self.post(client, "/say", {
+            "text": f"<@{DURI}> <!here> 오늘 할 일 & 회의?", "to": "duri"})
+        await self.settle(obj)
+        escaped = f"&lt;@{DURI}&gt; &lt;!here&gt; 오늘 할 일 &amp; 회의?"
+        (copy,) = self.web.messages
+        self.assertEqual((copy["channel"], copy["text"], copy["thread_ts"]), (HOME, escaped, None))
+        self.assertEqual(copy["username"], "🖥️ 데스크톱")
+        self.assertEqual(copy["metadata"]["event_type"], MIRROR_EVENT)
+        self.assertEqual((status, sent), (202, {"ts": copy["ts"], "thread_ts": copy["ts"], "to": "duri"}))
+        obj._handle_mention.assert_awaited_once()
+        root, text, event, target = obj._handle_mention.call_args.args
+        self.assertEqual((root, text, target), (copy["ts"], escaped, "duri"))
+        self.assertEqual(event["user"], APPROVER)
+        (human,) = self.events(obj, "human")
+        self.assertEqual((human["via"], human["me"], human["user"], human["text"]),
+                         ("desktop", True, APPROVER, escaped))
+
+    async def test_a_reply_goes_to_the_threads_owner(self):
+        obj = self.talking()
+        client = await self.connect(obj)
+        _, sent = await self.post(client, "/say", {"text": "이어서", "thread_ts": self.THREAD})
+        await self.settle(obj)
+        self.assertEqual((sent["thread_ts"], sent["to"]), (self.THREAD, "duri"))
+        self.assertEqual(self.web.messages[0]["thread_ts"], self.THREAD)
+
+    async def test_the_copy_coming_back_from_slack_is_never_answered(self):
+        """Every shape the copy can arrive in: with or without metadata, and before or
+        after desktop_say marked its ts, in a tracked thread where our own bot naming
+        another persona would otherwise be a handoff."""
+        for copy in ({"metadata": {"event_type": MIRROR_EVENT}, "text": f"<@{DURI}> 봐줘"},
+                     {"text": f"&lt;@{DURI}&gt; 봐줘"}):
+            with self.subTest(copy=copy):
+                obj = self.talking(respond_to_channel_messages=True)
+                for etype in ("message", "app_mention"):
+                    await self.deliver(obj, type=etype, user=OURS, bot_id="B1", ts="1791768901.1",
+                                       thread_ts=self.THREAD, **copy)
+                obj._handle_mention.assert_not_awaited()
+        # The control: with a live mention and no metadata it IS a handoff.
+        obj = self.talking()
+        await self.deliver(obj, user=OURS, bot_id="B1", ts="1791768903.1", thread_ts=self.THREAD,
+                           text=f"<@{DURI}> 봐줘")
+        obj._handle_mention.assert_awaited_once()
+
+    async def test_the_window_is_a_person_so_the_bot_hop_budget_starts_over(self):
+        obj = self.talking()
+        obj.state["threads"][self.THREAD].update(
+            bot_hops=MAX_BOT_HOPS, hop_limit_notified=True, pending_hop={"to": "duri"})
+        client = await self.connect(obj)
+        await self.post(client, "/say", {"text": "계속해요", "thread_ts": self.THREAD})
+        await self.settle(obj)
+        self.assertEqual(obj.state["threads"][self.THREAD], {"persona": "duri"})
+        self.assertFalse(obj._handle_mention.call_args.kwargs.get("bot_hop", False))
+
+    async def test_a_harness_behind_one_face_passes_the_message_on(self):
+        obj = self.talking(co_approver_env="T_CO", escalate_human_mentions=True)
+        client = await self.connect(obj)
+        _, sent = await self.post(client, "/say", {"text": f"<@{PERSON}> 이거 봐줘"})
+        await self.settle(obj)
+        obj._handle_mention.assert_not_awaited()
+        _, handoff = self.web.messages
+        self.assertEqual(handoff["thread_ts"], sent["ts"])
+        self.assertIn("<@U0FACEBOT> &lt;@U0PERSON0&gt; 이거 봐줘", handoff["text"])
+        self.assertNotIn(f"<@{PERSON}>", handoff["text"])
+
+    async def test_a_guest_thread_is_refused_before_anything_is_posted(self):
+        obj = self.talking()
+        obj.state["threads"][self.THREAD]["channel"] = GUEST
+        client = await self.connect(obj)
+        status, body = await self.post(client, "/say", {"text": "hi", "thread_ts": self.THREAD})
+        self.assertEqual(status, 400)
+        self.assertIn("guest channel", body["error"])
+        self.assertEqual(self.web.messages, [])
+
+    async def test_nobody_is_named_when_the_approver_is_unset_or_a_bot(self):
+        for env in ({"T_APPROVER": ""}, {"T_APPROVER": ENV["T_DRIVER"]},
+                    {"T_APPROVER": ENV["T_GUEST_BOTS"]}):
+            with self.subTest(env=env), patch.dict("os.environ", env):
+                obj = self.talking()
+                client = await self.connect(obj)
+                status, _ = await self.post(client, "/say", {"text": "안녕"})
+                await self.settle(obj)
+                self.assertEqual(status, 202)
+                self.assertEqual(obj._handle_mention.call_args.args[2]["user"], "")
+                (human,) = self.events(obj, "human")
+                self.assertEqual((human["user"], human["me"]), ("", False))
+
+    async def test_typing_approve_decides_nothing(self):
+        obj = self.talking()
+        obj.state["pending_approvals"] = [{"msg_ts": "9.9", "thread_ts": self.THREAD}]
+        client = await self.connect(obj)
+        await self.post(client, "/say", {"text": "승인", "thread_ts": self.THREAD})
+        await self.settle(obj)
+        self.assertEqual(obj.state["approved_threads"], {})
+        self.assertEqual(len(obj.state["pending_approvals"]), 1)
+
+    async def test_a_later_turn_reads_the_copy_as_the_persons_words(self):
+        obj = self.talking()
+        client = await self.connect(obj)
+        _, sent = await self.post(client, "/say", {"text": "3번 해줘"})
+        await self.settle(obj)
+        await obj.post("했어요", identity="mina", thread_ts=sent["ts"])
+        for message in self.web.messages:
+            message["user"] = OURS
+        lines = (await obj._thread_transcript(sent["ts"])).splitlines()
+        self.assertEqual(lines, [f"[{APPROVER}] 3번 해줘", "[mina] 했어요"])
+
+    async def test_bad_requests_are_named_and_post_nothing(self):
+        obj = self.talking()
+        client = await self.connect(obj)
+        for body in ({"text": "  "}, {}, {"text": "x" * 4000}, {"text": "<" * 3000}, {"text": 1},
+                     {"text": "hi", "to": "nobody"}, {"text": "hi", "thread_ts": "../../etc"}, []):
+            with self.subTest(body=str(body)[:40]):
+                status, answer = await self.post(client, "/say", body)
+                self.assertEqual(status, 400)
+                self.assertTrue(answer["error"])
+        self.assertEqual((await client.post("/say", data="text")).status, 400)
+        self.assertEqual(self.web.messages, [])
+
+    async def test_slack_refusing_the_copy_is_reported_and_starts_no_turn(self):
+        obj = self.talking()
+        obj.web = SimpleNamespace(chat_postMessage=AsyncMock(side_effect=RuntimeError("boom")))
+        client = await self.connect(obj)
+        status, body = await self.post(client, "/say", {"text": "hi"})
+        self.assertEqual(status, 502)
+        self.assertNotIn("boom", body["error"])
+        obj._handle_mention.assert_not_awaited()
+
+    async def test_without_a_connected_channel_the_window_can_only_watch(self):
+        obj = self.talking()
+        obj.ready.clear()
+        client = await self.connect(obj)
+        self.assertEqual((await self.post(client, "/say", {"text": "hi"}))[0], 503)
+
+    async def test_the_token_the_host_and_the_origin_are_checked_here_too(self):
+        obj = self.talking()
+        client = await self.connect(obj)
+        for headers, status in (({"Authorization": "Bearer wrong"}, 401), ({"Host": "evil.example"}, 421)):
+            resp = await client.post("/say", json={"text": "hi"}, headers=headers)
+            self.assertEqual(resp.status, status)
+        for origin, allowed in (("tauri://localhost", "GET, POST"), ("https://evil.example", None)):
+            pre = await client.options("/say", headers={"Origin": origin})
+            self.assertEqual(pre.headers.get("Access-Control-Allow-Methods"), allowed)
+        self.assertEqual(self.web.messages, [])
 
 
 if __name__ == "__main__":
