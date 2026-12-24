@@ -26,7 +26,7 @@ class FakeListener(ApprovalMixin):
             "pending_approvals": [{
                 "msg_ts": "card", "thread_ts": "t", "requester": "keeper",
                 "summary": "jot_memo", "reply_channel": "C1", "reply_thread_ts": "t", "ts": 1,
-                "tool": "jot_memo", "scope_hash": "",
+                "tool": "jot_memo", "args": {}, "scope_hash": "",
             }],
             "approved_threads": {},
             "relay_nonces": [],
@@ -122,12 +122,12 @@ class ApprovalReplayTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as raw:
             listener = self.listener(raw)
             await listener._on_interactive(_click("world_approve"))
-            self.assertTrue(listener.thread_approved("t", "jot_memo"))
+            self.assertTrue(listener.thread_approved("t", "jot_memo", {}, "keeper"))
             self.assertEqual(listener.resumed, ["keeper"])
-            listener.consume_thread_approval("t", "jot_memo")  # the gated tool ran
+            listener.consume_thread_approval("t", listener.thread_approved("t", "jot_memo", {}, "keeper"))  # the gated tool ran
 
             await listener._on_interactive(_click("world_approve"))
-            self.assertFalse(listener.thread_approved("t", "jot_memo"))
+            self.assertFalse(listener.thread_approved("t", "jot_memo", {}, "keeper"))
             self.assertEqual(listener.resumed, ["keeper"])
             self.assertEqual(len(listener.decisions), 1)
             listener.web.chat_update.assert_awaited_once()

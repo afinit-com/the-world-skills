@@ -110,9 +110,9 @@ class GateTests(unittest.TestCase):
         listener = _Listener(root)
         scope_hash, _ = approval_scope.fingerprint(root)
         listener.state["approved_threads"]["T"] = [
-            {"by": "U1", "tool": "apply", "scope_hash": scope_hash}]
-        self.assertTrue(listener.thread_approved("T", "apply"))
-        self.assertTrue(listener.thread_approved("T", "apply"))  # checking twice must not consume
+            {"by": "U1", "tool": "apply", "args": {}, "scope_hash": scope_hash}]
+        self.assertTrue(listener.thread_approved("T", "apply", {}, "keeper"))
+        self.assertTrue(listener.thread_approved("T", "apply", {}, "keeper"))  # checking twice must not consume
 
     def test_editing_the_approved_file_drops_the_grant(self) -> None:
         root = _repo()
@@ -121,10 +121,10 @@ class GateTests(unittest.TestCase):
         listener = _Listener(root)
         scope_hash, _ = approval_scope.fingerprint(root)
         listener.state["approved_threads"]["T"] = [
-            {"by": "U1", "tool": "apply", "scope_hash": scope_hash}]
+            {"by": "U1", "tool": "apply", "args": {}, "scope_hash": scope_hash}]
 
         target.write_text("DROP TABLE t;")
-        self.assertFalse(listener.thread_approved("T", "apply"))
+        self.assertFalse(listener.thread_approved("T", "apply", {}, "keeper"))
         # Dropped, not just reported: a later call must not find it again.
         self.assertNotIn("T", listener.state["approved_threads"])
         self.assertIn("changed after the approval", listener.last_refusal("T"))
@@ -136,13 +136,13 @@ class GateTests(unittest.TestCase):
         listener = _Listener(root)
         scope_hash, _ = approval_scope.fingerprint(root)
         listener.state["approved_threads"]["T"] = [
-            {"by": "U1", "tool": "apply", "scope_hash": scope_hash}]
+            {"by": "U1", "tool": "apply", "args": {}, "scope_hash": scope_hash}]
         (root / "sneaky.sql").write_text("DROP TABLE t;")
-        self.assertFalse(listener.thread_approved("T", "apply"))
+        self.assertFalse(listener.thread_approved("T", "apply", {}, "keeper"))
 
     def test_no_grant_is_still_just_no(self) -> None:
         listener = _Listener(_repo())
-        self.assertFalse(listener.thread_approved("T", "apply"))
+        self.assertFalse(listener.thread_approved("T", "apply", {}, "keeper"))
         self.assertEqual("", listener.last_refusal("T"))
 
 
@@ -159,7 +159,7 @@ class MessageApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.gateway.state["worktrees"] = {str(self.root): {"thread_ts": "t"}}
         scope_hash, scope_files = approval_scope.fingerprint(self.root)
         self.gateway.state["pending_approvals"][0] |= {
-            "tool": "apply", "scope_hash": scope_hash, "scope_files": scope_files}
+            "tool": "apply", "args": {}, "scope_hash": scope_hash, "scope_files": scope_files}
         self.ran = 0
 
         @tool("apply", "applies the migration", {})
@@ -167,11 +167,8 @@ class MessageApprovalTests(unittest.IsolatedAsyncioTestCase):
             self.ran += 1
             return result(0, "applied")
 
-        self.gated = make_approval_gated(
-            apply, is_approved=lambda: self.gateway.thread_approved("t", "apply"),
-            consume=lambda: self.gateway.consume_thread_approval("t", "apply"),
-            refusal=lambda: self.gateway.last_refusal("t"),
-        )
+        persona = SimpleNamespace(key="main")
+        [self.gated] = self.gateway._gate_tools(persona, "t", [apply], "the approver")
 
     async def approve(self, how: str) -> None:
         if how == "typed":

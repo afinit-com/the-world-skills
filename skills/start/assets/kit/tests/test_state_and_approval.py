@@ -105,7 +105,7 @@ class FakeApprovalGateway(ApprovalMixin):
             "threads": {"t": {"persona": "main"}},
             "pending_approvals": [
                 {"thread_ts": "t", "requester": "main", "summary": "publish", "msg_ts": "m", "ts": 1,
-                 "tool": "publish", "scope_hash": ""}
+                 "tool": "publish", "args": {}, "scope_hash": ""}
             ],
             "approved_threads": {},
             "relay_nonces": [],
@@ -140,10 +140,10 @@ class SlackApprovalContractTests(unittest.IsolatedAsyncioTestCase):
             gateway = FakeApprovalGateway(Path(raw))
             handled = await gateway.on_approver_message("t", "approve", {"user": "U1"})
             self.assertTrue(handled)
-            self.assertTrue(gateway.thread_approved("t", "publish"))
+            self.assertTrue(gateway.thread_approved("t", "publish", {}, "keeper"))
             self.assertEqual(gateway.resumed, ["main"])
-            gateway.consume_thread_approval("t", "publish")
-            self.assertFalse(gateway.thread_approved("t", "publish"))
+            gateway.consume_thread_approval("t", gateway.thread_approved("t", "publish", {}, "keeper"))
+            self.assertFalse(gateway.thread_approved("t", "publish", {}, "keeper"))
 
 
 class FakeHopGateway(ApprovalMixin):

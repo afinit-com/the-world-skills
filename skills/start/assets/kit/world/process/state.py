@@ -41,8 +41,9 @@ def default_state(harness: "Harness") -> dict:
         # worktree path -> {branch, thread_ts, created, confirm_requested_at}
         "worktrees": {},
         # Live APPROVAL_REQUEST buttons not yet clicked: [{msg_ts, thread_ts,
-        # requester, tool, summary, scope_hash, scope_files, ts}]. `tool` is the one gated
-        # tool an approval will open. Injected into every thread turn so independent
+        # requester, tool, args, holder, summary, scope_hash, scope_files, ts}]. An approval
+        # opens one call: `holder` running `tool` with `args`, the whole input (None: none
+        # was recorded, and the card says so). Injected into every thread turn so independent
         # sessions stop re-requesting the same action. Removed on approve/deny.
         "pending_approvals": [],
         # GRANTED approvals, thread_ts -> [{by, at, summary, tool, scope_hash, ...}], one
