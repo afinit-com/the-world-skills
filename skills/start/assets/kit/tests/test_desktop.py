@@ -2,6 +2,7 @@
 window reads it from (token, Host check, CORS, snapshot, SSE replay)."""
 import asyncio
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,11 +14,20 @@ from aiohttp.test_utils import TestClient, TestServer
 from world.desktop import DesktopHub
 from world.desktop.hub import SUBSCRIBER_QUEUE
 from world.desktop.server import DesktopServer
+from world.process.ledger import mark_decisions_live
+from world.process.orchestrator import flush_run_log
 from world.slack.blocks import card
 from world.slack.desktop_input import MIRROR_EVENT
 from world.slack.listener import MAX_BOT_HOPS, SlackListener
 from world.slack.ui import ToolTrail
-from world.types import DesktopConfig, Persona, SlackConfig, StatusPhrases
+from world.toolkit import result, tool
+from world.types import (
+    ENGLISH_APPROVAL_PHRASES,
+    DesktopConfig,
+    Persona,
+    SlackConfig,
+    StatusPhrases,
+)
 
 TOKEN = "t" * 43
 
@@ -241,6 +251,7 @@ class SlackCase(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(env.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        self.addCleanup(flush_run_log)  # runs first: a queued write would race the rmtree
         self.home = Path(tmp.name)
 
     def listener(self, *, desktop=DesktopConfig(), harness=None, **slack) -> SlackListener:
@@ -555,6 +566,227 @@ class SayTests(HttpCase):
             pre = await client.options("/say", headers={"Origin": origin})
             self.assertEqual(pre.headers.get("Access-Control-Allow-Methods"), allowed)
         self.assertEqual(self.web.messages, [])
+
+
+
+class DecideTests(HttpCase):
+    """An ask raised by the real post_approval_buttons, decided over HTTP, and spent by a
+    tool behind the real gate. Where it can, a test runs the Slack button beside it."""
+
+    THREAD = "1791768800.000100"
+    WAYS = ("button", "desktop")
+
+    async def asked(self, *, files: dict | None = None, **config):
+        """(listener, client, the card's ts, the gated tool, its worktree or None)."""
+        obj = self.listener(**config)
+        mark_decisions_live(obj.harness)
+        obj.state["threads"][self.THREAD] = {"persona": "mina"}
+        obj._handle_mention = AsyncMock()
+        root = None
+        if files is not None:
+            root = Path(tempfile.mkdtemp(dir=self.home))
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            for name, body in files.items():
+                (root / name).write_text(body)
+            obj.state["worktrees"][str(root)] = {"thread_ts": self.THREAD}
+        self.ran = 0
+
+        @tool("publish", "posts the notes", {})
+        async def publish(_args: dict) -> dict:
+            self.ran += 1
+            return result(0, "posted")
+
+        duri = obj.harness.personas["duri"]
+        duri.mention_tools = [publish]
+        (gated,) = await obj._gated_write_tools(duri, self.THREAD)
+        await obj.post_approval_buttons(self.THREAD, "PR #131 머지", requester="duri")
+        return obj, await self.connect(obj), self.web.messages[-1]["ts"], gated, root
+
+    def click(self, action: str, ts: str, user: str = APPROVER) -> dict:
+        card_ = next(m for m in self.web.messages if m["ts"] == ts)
+        button = card_["blocks"][-1]["elements"][0]
+        return {"type": "block_actions", "user": {"id": user},
+                "actions": [{"action_id": f"world_{action}", "value": button["value"]}],
+                "message": {"ts": ts, "thread_ts": card_["thread_ts"], "blocks": card_["blocks"]}}
+
+    async def decide(self, way: str, obj, client, ts: str, decision: str = "approve") -> None:
+        if way == "button":
+            await obj._on_interactive(self.click(decision, ts))
+            return
+        status, _ = await self.post(client, f"/approvals/{ts}", {"decision": decision})
+        self.assertEqual(status, 202)
+        await self.settle(obj)
+
+    async def runs(self, gated) -> bool:
+        return not (await gated.handler({})).get("is_error")
+
+    def ledger(self, obj) -> list[dict]:
+        path = obj.harness.ledger_path
+        return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+    async def test_a_window_decision_is_the_button_decision(self):
+        """Everything a decision leaves behind, side by side: the grant, the ledger, what
+        Slack was told, who is resumed. Only the way in is named differently."""
+        for decision in ("approve", "deny"):
+            left = {}
+            for way in self.WAYS:
+                obj, client, ts, gated, _ = await self.asked(files={"m.sql": "ALTER"})
+                obj.harness.ledger_path.unlink(missing_ok=True)
+                await self.decide(way, obj, client, ts, decision)
+                (line,) = self.ledger(obj)
+                self.assertEqual(line.pop("kind"), way)
+                (update,) = self.web.updates
+                self.assertNotIn("actions", [b["type"] for b in update["blocks"]])
+                footer = update["blocks"][-1]["elements"][0]["text"]
+                self.assertEqual(footer.endswith(" · 🖥️ 데스크톱"), way == "desktop")
+                resume = obj._handle_mention.call_args
+                left[way] = {
+                    "grants": _without_times(obj.state["approved_threads"]),
+                    "pending": obj.state["pending_approvals"],
+                    "ledger": _without_times(line),
+                    "card": update["blocks"][:-1],
+                    "footer": footer.removesuffix(" · 🖥️ 데스크톱"),
+                    "thread": [m["blocks"] for m in self.web.messages[1:]],
+                    "resume": (resume.args, resume.kwargs),
+                    "runs": [await self.runs(gated), await self.runs(gated)],
+                }
+            with self.subTest(decision=decision):
+                self.assertEqual(left["desktop"], left["button"])
+                self.assertEqual(left["desktop"]["runs"], [decision == "approve", False])
+                self.assertEqual(left["desktop"]["pending"], [])
+                self.assertIn("m.sql", str(left["desktop"]["card"]))
+                self.assertEqual(left["desktop"]["resume"][0][3],
+                                 "duri" if decision == "approve" else "mina")
+
+    async def test_files_edited_after_the_decision_are_not_covered(self):
+        for way in self.WAYS:
+            with self.subTest(way=way):
+                obj, client, ts, gated, root = await self.asked(files={"m.sql": "ALTER"})
+                await self.decide(way, obj, client, ts)
+                (root / "m.sql").write_text("DROP TABLE t")
+                self.assertFalse(await self.runs(gated))
+                self.assertEqual((self.ran, obj.state["approved_threads"]), (0, {}))
+
+    async def test_files_edited_between_the_ask_and_the_decision(self):
+        """The grant is pinned to the files as they are when the decision arrives, so an
+        edit made while the approver was reading is part of what was approved, and one
+        made afterwards is not. What matters here is that both ways in agree."""
+        left = {}
+        for way in self.WAYS:
+            obj, client, ts, gated, root = await self.asked(files={"m.sql": "ALTER"})
+            (root / "m.sql").write_text("ALTER TABLE t")
+            (root / "extra.sql").write_text("new")
+            await self.decide(way, obj, client, ts)
+            left[way] = (_without_times(obj.state["approved_threads"]), await self.runs(gated))
+        self.assertEqual(left["desktop"], left["button"])
+        grants, ran = left["desktop"]
+        self.assertTrue(ran)
+        self.assertEqual(grants[self.THREAD]["scope_files"], ["extra.sql", "m.sql"])
+
+    async def test_the_window_is_shown_the_files_the_card_names(self):
+        obj, client, ts, _, _ = await self.asked(files={"m.sql": "ALTER"})
+        snap = await (await client.get("/snapshot")).json()
+        (ask,) = snap["pending_approvals"]
+        self.assertEqual((ask["msg_ts"], ask["requester"]), (ts, "duri"))
+        self.assertIn("`m.sql`", ask["summary"])
+        self.assertEqual(self.events(obj, "approvals")[-1]["pending"], [ask])
+
+    async def test_an_ask_is_decided_once_by_whoever_comes_first(self):
+        """Two requests in flight together, then a late one, then a click in Slack."""
+        obj, client, ts, gated, _ = await self.asked()
+        answers = await asyncio.gather(*(
+            self.post(client, f"/approvals/{ts}", {"decision": d}) for d in ("approve", "deny")))
+        self.assertEqual(sorted(status for status, _ in answers), [202, 409])
+        won = next(body["decision"] for status, body in answers if status == 202)
+        await self.settle(obj)
+        self.assertEqual((await self.post(client, f"/approvals/{ts}", {"decision": "approve"}))[0], 409)
+        await obj._on_interactive(self.click("approve", ts))
+        self.assertEqual([line["decision"] for line in self.ledger(obj)], [won])
+        self.assertEqual(await self.runs(gated), won == "approved")
+        self.assertFalse(await self.runs(gated))
+        obj._handle_mention.assert_awaited_once()
+
+    async def test_an_ask_answered_in_slack_is_gone_from_the_window(self):
+        for how in ("click", "typed"):
+            with self.subTest(how=how):
+                obj, client, ts, _, _ = await self.asked()
+                if how == "click":
+                    await obj._on_interactive(self.click("deny", ts))
+                else:
+                    await self.deliver(obj, user=APPROVER, text="승인", ts="1791769000.1",
+                                       thread_ts=self.THREAD)
+                self.assertEqual(self.events(obj, "approvals")[-1]["pending"], [])
+                status, body = await self.post(client, f"/approvals/{ts}", {"decision": "approve"})
+                self.assertEqual((status, body["error"]), (409, "that ask is no longer open"))
+
+    async def test_with_no_one_to_decide_as_nothing_is_decided(self):
+        driver, guest = ENV["T_DRIVER"], ENV["T_GUEST_BOTS"]
+        for name, env, config in (
+            ("unset", {"T_APPROVER": ""}, {}),
+            ("only a co-approver", {"T_APPROVER": ""}, {"co_approver_env": "T_CO"}),
+            ("only a list", {"T_APPROVER": "", "T_MORE": PERSON}, {"approvers_env": "T_MORE"}),
+            ("the driver", {"T_APPROVER": driver}, {}),
+            ("a guest bot", {"T_APPROVER": guest}, {}),
+        ):
+            with self.subTest(name), patch.dict("os.environ", env):
+                obj, client, ts, gated, _ = await self.asked(**config)
+                for decision in ("approve", "deny"):
+                    status, body = await self.post(client, f"/approvals/{ts}", {"decision": decision})
+                    self.assertEqual(status, 403)
+                    self.assertIn("T_APPROVER", body["error"])
+                self.assertEqual(len(obj.state["pending_approvals"]), 1)
+                self.assertEqual((self.web.updates, self.ledger(obj)), ([], []))
+                self.assertFalse(await self.runs(gated))
+
+    async def test_an_ask_in_a_guest_channel_is_answered_there(self):
+        obj, client, _, _, _ = await self.asked()
+        obj.state["threads"]["1791768700.000100"] = {"persona": "mina", "channel": GUEST}
+        await obj.post_approval_buttons("1791768700.000100", "티켓 수정", requester="mina")
+        card_ = self.web.messages[-1]
+        await self.decide("desktop", obj, client, card_["ts"])
+        self.assertEqual([m["channel"] for m in (card_, self.web.messages[-1], self.web.updates[-1])],
+                         [GUEST] * 3)
+
+    async def test_a_relayed_ask_sends_its_answer_back_to_where_it_came_from(self):
+        obj, client, _, _, _ = await self.asked()
+        await obj.post_approval_buttons(self.THREAD, "릴레이", requester="mina",
+                                        reply_channel=RELAY, reply_thread_ts="1791768600.000100")
+        await self.decide("desktop", obj, client, self.web.messages[-1]["ts"])
+        answer = self.web.messages[-1]
+        self.assertEqual((answer["channel"], answer["thread_ts"]), (RELAY, "1791768600.000100"))
+        obj._handle_mention.assert_not_awaited()  # the origin harness runs the work
+
+    async def test_the_answer_keeps_the_language_of_the_ask(self):
+        obj = self.listener(harness={"approval_phrases_by_language": {"en": ENGLISH_APPROVAL_PHRASES}})
+        mark_decisions_live(obj.harness)
+        obj._handle_mention = AsyncMock()
+        obj.state["threads"][self.THREAD] = {"persona": "mina", "lang": "en"}
+        await obj.post_approval_buttons(self.THREAD, "merge", requester="mina")
+        asked = self.web.messages[-1]
+        await self.decide("desktop", obj, await self.connect(obj), asked["ts"])
+        (update,) = self.web.updates
+        self.assertEqual(update["blocks"][:-1], asked["blocks"][:-1])
+        self.assertTrue(update["text"].startswith(
+            ENGLISH_APPROVAL_PHRASES.resolved_approved.format(who=APPROVER)))
+
+    async def test_malformed_requests_are_refused(self):
+        obj, client, ts, _, _ = await self.asked()
+        for path, body in ((ts, {"decision": "yes"}), (ts, {}), (ts, []), ("nope", {"decision": "approve"})):
+            self.assertEqual((await self.post(client, f"/approvals/{path}", body))[0], 400)
+        unknown = await self.post(client, "/approvals/1791768999.000999", {"decision": "approve"})
+        self.assertEqual(unknown[0], 409)
+        wrong = await client.post(f"/approvals/{ts}", json={"decision": "approve"},
+                                  headers={"Authorization": "Bearer wrong"})
+        self.assertEqual(wrong.status, 401)
+        obj.ready.clear()
+        self.assertEqual((await self.post(client, f"/approvals/{ts}", {"decision": "approve"}))[0], 503)
+        self.assertEqual(len(obj.state["pending_approvals"]), 1)
+
+
+def _without_times(value):
+    if isinstance(value, dict):
+        return {k: _without_times(v) for k, v in value.items() if k not in ("at", "ts", "time")}
+    return [_without_times(v) for v in value] if isinstance(value, list) else value
 
 
 if __name__ == "__main__":

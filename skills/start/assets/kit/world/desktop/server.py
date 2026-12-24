@@ -5,11 +5,14 @@
                     the Last-Event-ID header replays what the window missed
     POST /say       {"text", "thread_ts"?, "to"?} — talk to the bots from the window; the
                     harness answers and Slack gets a copy (world/slack/desktop_input.py)
+    POST /approvals/<msg_ts>  {"decision": "approve"|"deny"} — decide an open ask as the
+                    approver; the same code a Slack button click runs
 
 🔒 Why a token on a loopback port: 127.0.0.1 keeps other machines out, not other
 programs. Any local process, and any web page the user has open (through DNS
 rebinding or a plain fetch), can reach a loopback port. The token is the only thing
-that makes "the desktop window" a narrower audience than "everything on this Mac". So:
+that makes "the desktop window" a narrower audience than "everything on this Mac", and
+since this server can approve, that difference is the approval gate. So:
 
   - every request needs `Authorization: Bearer <token>` (or `?token=` for an
     EventSource, which cannot set headers), compared in constant time;
@@ -89,6 +92,7 @@ class DesktopServer:
         self.app.router.add_get("/snapshot", self._snapshot)
         self.app.router.add_get("/events", self._events)
         self.app.router.add_post("/say", self._say)
+        self.app.router.add_post("/approvals/{msg_ts}", self._decide)
 
     # --- the gate --------------------------------------------------------------
 
@@ -146,6 +150,21 @@ class DesktopServer:
         except ValueError:
             return None
         return body if isinstance(body, dict) else None
+
+    async def _decide(self, request: web.Request) -> web.Response:
+        decide = self._channel_call("desktop_decide")
+        if decide is None:
+            return web.json_response({"error": "slack is not connected"}, status=503)
+        from ..slack.desktop_input import DesktopInputError
+
+        decision = (await self._json_body(request) or {}).get("decision")
+        if decision not in ("approve", "deny"):
+            return web.json_response({"error": 'decision is "approve" or "deny"'}, status=400)
+        try:
+            done = await decide(request.match_info["msg_ts"], decision == "approve")
+        except DesktopInputError as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
+        return web.json_response(done, status=202)
 
     async def _say(self, request: web.Request) -> web.Response:
         say = self._channel_call("desktop_say")

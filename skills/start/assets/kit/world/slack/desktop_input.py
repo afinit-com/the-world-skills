@@ -1,9 +1,10 @@
 """Talking to the bots from the desktop window — the harness answers, Slack keeps the record.
 
 Mixed into SlackListener, so `self` is the listener. world/desktop/server.py's POST /say
-calls `desktop_say`; nothing on the Slack side does.
+calls `desktop_say` and POST /approvals/<msg_ts> calls `desktop_decide`; nothing on the
+Slack side calls either.
 
-What it does, in order:
+What saying something does, in order:
   1. posts a COPY of what the person typed into the home channel, through the main bot
      token under DesktopConfig.mirror_name, so the Slack thread stays the whole record;
   2. hands it to _dispatch_human, the same function a person's Slack message goes
@@ -58,6 +59,18 @@ class DesktopInputError(ValueError):
     """A request the window should fix (bad text, unknown thread). Its message is shown."""
 
     status = 400
+
+
+class DesktopForbiddenError(DesktopInputError):
+    """The harness has no one the window could be deciding as."""
+
+    status = 403
+
+
+class DesktopConflictError(DesktopInputError):
+    """The ask is no longer open: already decided (here or in Slack), or never existed."""
+
+    status = 409
 
 
 class DesktopSlackError(DesktopInputError):
@@ -148,6 +161,39 @@ class DesktopInputMixin:
         self._desktop_task(self._dispatch_human(
             root, escaped, event, "app_mention", ts, person, [target]))
         return {"ts": ts, "thread_ts": root, "to": target}
+
+    async def desktop_decide(self, msg_ts: str, approve: bool) -> dict:
+        """Approve or deny the open ask whose card is `msg_ts`, as the approver.
+
+        🔒 The window is trusted as the approver because it holds the desktop token, which
+        only the user running this harness can read (desktop.json is owner-only). The
+        approver it stands for still has to pass is_approver, the check a click passes
+        (desktop_person), and it fails closed the same way: with no APPROVER_SLACK_ID there
+        is no one to decide as, so nothing is decided. A co_approver alone is a relay bot,
+        and a list of further approvers does not say which of them is at the desk.
+
+        From there it is the button's own code: claim_ask, then settle_ask."""
+        if not _SLACK_TS.fullmatch(msg_ts or ""):
+            raise DesktopInputError("msg_ts is not a Slack timestamp")
+        slack = self.harness.slack
+        person = desktop_person(self.harness)
+        if not person:
+            raise DesktopForbiddenError(
+                f"{slack.approver_env} names no one who may approve, so nothing was decided")
+        entry = self.claim_ask(msg_ts)
+        if entry is None:
+            raise DesktopConflictError("that ask is no longer open")
+        thread_ts = entry.get("thread_ts") or msg_ts
+
+        async def resolve_buttons(result_line: str) -> None:
+            await self.resolve_card(self.ask_blocks(entry), thread_ts, msg_ts,
+                                    f"{result_line} · {self.harness.desktop.mirror_name}")
+
+        self._desktop_task(self.settle_ask(
+            entry, approve, msg_ts=msg_ts, thread_ts=thread_ts, value="", clicker=person,
+            resolve_buttons=resolve_buttons, kind="desktop"))
+        return {"msg_ts": msg_ts, "thread_ts": thread_ts,
+                "decision": "approved" if approve else "denied"}
 
     def _desktop_task(self, work: "Coroutine") -> None:
         """Run a turn the window started, after its request was answered."""

@@ -35,6 +35,11 @@ which cannot set headers. The Host must be `127.0.0.1` or `localhost`. CORS answ
   start a new thread. An error is `{"error"}`: `400` names what to fix (a thread in a guest
   channel included), `502` means Slack did not take the message, `503` that Slack is not
   connected.
+- `POST /approvals/<msg_ts>` `{"decision": "approve" | "deny"}`: decide an open ask
+  (`msg_ts` from `pending_approvals`) as the approver. Returns `202`; the `approvals`
+  event confirms it left the list. `409` means it is no longer open (decided here or in
+  Slack), `403` that `APPROVER_SLACK_ID` names no one who may approve, `400` a malformed
+  request, `503` that Slack is not connected.
 - `GET /events`: Server-Sent Events. Resume with `Last-Event-ID` or `?since=<id>`. A
   window that falls 100 events behind is disconnected and should reconnect with `since`.
 
@@ -78,3 +83,15 @@ Slack-escaped, so a typed `<@U…>` or `<!here>` stays text, and it carries
 answered a second time, even when it names another persona.
 
 "승인" or "approve" typed as a message decides nothing.
+
+## Approving from the window
+
+A decision runs the same code as the Slack button, from claiming the ask onwards: the grant
+and the files it is pinned to, the ledger line, the answer in the thread and the resumed
+turn are the same. Two things name the way it was made. The `ledger.jsonl` line has
+`"kind": "desktop"`, and the Slack card, which loses its buttons, ends with
+`DesktopConfig.mirror_name`.
+
+An ask is decided once, whichever of the window and Slack comes first. `403` also covers an
+`APPROVER_SLACK_ID` that is listed as the driver or a guest bot, and a harness that has only
+a co-approver or `approvers_env`: neither says who is sitting at the window.

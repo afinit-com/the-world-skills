@@ -85,6 +85,34 @@ class ApprovalMixin:
             self.harness.log(f"ledger refused a real decision ({entry.get('kind')}): {exc}")
             await self.post(thread_approval_phrases(self, thread_ts).ledger_gap, thread_ts=thread_ts)
 
+    def _ask_addressing(self, requester: str) -> tuple[str, str]:
+        """(the mention an approval card opens with, the requester's shown name)."""
+        slack = self.harness.slack
+        main_key = self.harness.main_persona.key
+        # SIM108 wants a ternary here. The ternary has nowhere to put these two comments,
+        # and the routing rule they record is the whole reason this branch exists.
+        if requester == main_key:  # noqa: SIM108
+            # The main persona is the harness's sole point of contact with the
+            # approver — its own approval asks go straight there.
+            addressee = slack.addressee
+        else:
+            # Everyone else routes through the main persona first, instead of
+            # independently pinging the approver — single hub, matches the roster
+            # hand-off convention (found live: every persona's approval
+            # ask pinged the approver directly, so the hub was never actually
+            # looped into sub-persona threads).
+            addressee = self.identities.get(main_key, {}).get("user_id")
+        mention = f"<@{addressee}> " if addressee else ""
+        return mention, self.identities.get(requester, {}).get("display", requester)
+
+    def ask_blocks(self, ask: dict) -> list[dict]:
+        """The words of a pending ask's card, without its buttons, rebuilt from the entry.
+        A click brings the card's blocks with it; a decision made outside Slack does not."""
+        ph = thread_approval_phrases(self, language=ask.get("lang", ""))
+        mention, name = self._ask_addressing(ask.get("requester", ""))
+        summary = ask.get("request_summary") or ask.get("summary", "")
+        return text_blocks(ph.request_block.format(mention=mention, name=name, summary=summary))
+
     async def post_approval_buttons(
         self,
         thread_ts: str,
@@ -110,26 +138,10 @@ class ApprovalMixin:
         channel, or the guest channel the thread was answered in."""
         if not self.web:
             return
-        req_name = self.identities.get(requester, {}).get("display", requester)
-        slack = self.harness.slack
         # Where this thread is: the home channel, or the guest channel it was asked in.
         here = thread_channel(self, thread_ts)
         value = f"{reply_channel or here}:{reply_thread_ts or thread_ts}|{requester}"
-        main_key = self.harness.main_persona.key
-        # SIM108 wants a ternary here. The ternary has nowhere to put these two comments,
-        # and the routing rule they record is the whole reason this branch exists.
-        if requester == main_key:  # noqa: SIM108
-            # The main persona is the harness's sole point of contact with the
-            # approver — its own approval asks go straight there.
-            addressee = slack.addressee
-        else:
-            # Everyone else routes through the main persona first, instead of
-            # independently pinging the approver — single hub, matches the roster
-            # hand-off convention (found live: every persona's approval
-            # ask pinged the approver directly, so the hub was never actually
-            # looped into sub-persona threads).
-            addressee = self.identities.get(main_key, {}).get("user_id")
-        mention = f"<@{addressee}> " if addressee else ""
+        mention, req_name = self._ask_addressing(requester)
         # Name the files in the ask. The fingerprint is what the code compares; a human
         # cannot review a hash, and "approve this" with nothing but a sentence from the
         # agent is the same unverifiable promise everywhere else in this kit refuses.
@@ -610,6 +622,19 @@ class ApprovalMixin:
         except Exception as exc:  # noqa: BLE001 — a courtesy note, never worth failing over
             self.harness.log(f"ephemeral note to {clicker} failed: {exc!r}")
 
+    async def resolve_card(
+        self, blocks: list[dict], thread_ts: str, msg_ts: str, result_line: str
+    ) -> None:
+        """Replace a button message with the decision: buttons disappear, audit line stays."""
+        try:
+            kept = [b for b in blocks if b.get("type") != "actions"]
+            kept.append({"type": "context", "elements": [{"type": "mrkdwn", "text": result_line}]})
+            await slack_call(self.web, "chat_update",
+                channel=thread_channel(self, thread_ts), ts=msg_ts, text=result_line, blocks=kept
+            )
+        except Exception:  # noqa: BLE001 — best-effort edit; fall back to a plain reply
+            await self.post(result_line, thread_ts=thread_ts)
+
     async def _on_interactive(self, payload: dict) -> None:
         """Block Kit button clicks. Approve/deny is the ONE decision that must stay
         with the approver — everyone else's clicks are politely rejected."""
@@ -650,17 +675,7 @@ class ApprovalMixin:
             return
 
         async def resolve_buttons(result_line: str) -> None:
-            # Replace the button message with the decision — buttons disappear,
-            # audit line stays.
-            try:
-                original = msg.get("blocks", [])
-                kept = [b for b in original if b.get("type") != "actions"]
-                kept.append({"type": "context", "elements": [{"type": "mrkdwn", "text": result_line}]})
-                await slack_call(self.web, "chat_update",
-                    channel=thread_channel(self, thread_ts), ts=msg_ts, text=result_line, blocks=kept
-                )
-            except Exception:  # noqa: BLE001 — best-effort edit; fall back to a plain reply
-                await self.post(result_line, thread_ts=thread_ts)
+            await self.resolve_card(msg.get("blocks", []), thread_ts, msg_ts, result_line)
 
         # Destroying a worktree is gated the same way every outward action is: only an
         # approver's click gets past the check above, and this runs after it.
@@ -714,9 +729,6 @@ class ApprovalMixin:
 
         if action_id not in ("world_approve", "world_deny"):
             return
-        approved = action_id == "world_approve"
-
-        pending = self.state.get("pending_approvals", [])
         # A click decides the ask its OWN message posted, and nothing else. This used to
         # fall back to an empty entry and carry on: a button with no open ask behind it —
         # the same card clicked twice, a card already answered, the button left in the
@@ -725,7 +737,7 @@ class ApprovalMixin:
         # message carried it to 승인됨, and woke the requester, so a tool that had already
         # run on its one approval ran again. No open ask, no decision: only the clicker
         # hears that it is gone.
-        entry = next((p for p in pending if msg_ts and p.get("msg_ts") == msg_ts), None)
+        entry = self.claim_ask(msg_ts)
         if entry is None:
             await self._tell_clicker(clicker, thread_ts, thread_approval_phrases(self, thread_ts).approval_stale)
             self.harness.log(
@@ -733,10 +745,37 @@ class ApprovalMixin:
                 "pending ask — ignored"
             )
             return
-        # Spend the ask BEFORE the first await: a double click arrives as two events, and
-        # the second must find nothing to decide (the Discord gateway does the same).
-        self.state["pending_approvals"] = [p for p in pending if p is not entry]
-        publish_pending(self.harness, self.state)
+        await self.settle_ask(
+            entry, action_id == "world_approve", msg_ts=msg_ts, thread_ts=thread_ts, value=value,
+            clicker=clicker, resolve_buttons=resolve_buttons,
+        )
+
+    def claim_ask(self, msg_ts: str) -> dict | None:
+        """Take the open ask whose card is `msg_ts` off the pending list, or None when
+        there is none: decided already, or never asked.
+
+        Not async on purpose. Whoever decides calls this BEFORE its first await: a double
+        click arrives as two events, a click and the desktop window can race, and the
+        second must find nothing to decide (the Discord gateway does the same)."""
+        pending = self.state.get("pending_approvals", [])
+        entry = next((p for p in pending if msg_ts and p.get("msg_ts") == msg_ts), None)
+        if entry is not None:
+            self.state["pending_approvals"] = [p for p in pending if p is not entry]
+            publish_pending(self.harness, self.state)
+        return entry
+
+    async def settle_ask(
+        self, entry: dict, approved: bool, *, msg_ts: str, thread_ts: str, value: str,
+        clicker: str, resolve_buttons, kind: str = "button",
+    ) -> None:
+        """Carry out one decision on a claimed ask: redraw the card, open or clear the
+        grant, record it, relay the answer, resume the thread.
+
+        The Slack button and the desktop window (desktop_input.desktop_decide) both end
+        here, so a decision means the same whichever way it was made. The caller has
+        already checked is_approver(clicker) and claimed the ask. `kind` is only how the
+        ledger names the way in."""
+        slack = self.harness.slack
         language = entry.get("lang") or thread_language(self, thread_ts)
         ph = thread_approval_phrases(self, language=language)
         await resolve_buttons(
@@ -778,7 +817,7 @@ class ApprovalMixin:
         # approvals cannot answer "what has this harness already been told no to?", which
         # is the question recent_rejections_snippet exists to answer.
         await self._record_decision(thread_ts, {
-            "kind": "button", "decision": "approved" if approved else "denied",
+            "kind": kind, "decision": "approved" if approved else "denied",
             "by": clicker,
             # A button is only clickable by a human in the Slack UI
             # (a bot can't click), so this is a human decision unless the clicker id is the
