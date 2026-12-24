@@ -80,6 +80,7 @@ from .rules import (  # noqa: F401 — APPROVAL_MARKER re-exported
     LAST_HOP_NOTE,
     LAST_HOP_NOTE_UNATTENDED,
 )
+from ..desktop import hub_of
 
 if TYPE_CHECKING:
     from ..harness import Harness
@@ -87,6 +88,21 @@ if TYPE_CHECKING:
 SEEN_TS_TTL_S = 600  # de-dup window for at-least-once event retries / dual-delivery
 MENTION_RE = re.compile(r"<@(U[A-Z0-9]+)>")
 MAX_BOT_HOPS = 4  # caps bot-to-bot handoffs per thread until a human speaks again
+
+
+def publish_human(listener, thread_ts: str, text: str, event: dict, msg_ts: str,
+                  author: str, target: str) -> None:
+    """What a person said to the bots, for the desktop companion. Home channel only, like
+    the personas' own lines. `text` stays as Slack delivers it (mentions as <@U…>, and
+    & < > escaped); the window renders it."""
+    hub = hub_of(listener.harness)
+    if hub is None:
+        return
+    slack = listener.harness.slack
+    if event.get("channel", slack.channel) != slack.channel:
+        return
+    hub.publish("human", dedup=msg_ts, user=author, me=slack.is_approver(author),
+                to=target, text=text, ts=msg_ts, thread_ts=thread_ts)
 
 
 class SlackListener(PostingMixin, ApprovalMixin, MentionMixin):
@@ -324,6 +340,7 @@ class SlackListener(PostingMixin, ApprovalMixin, MentionMixin):
             target = (mentioned[0] if mentioned else
                       threads.get(thread_ts, {}).get("persona") or self.harness.main_persona.key)
             self._mark_handled(msg_ts)
+            publish_human(self, thread_ts, text, event, msg_ts, author, target)
             # A harness with no human-facing interface hands every human
             # conversation to the single face (the co_approver bot) rather than
             # answering as one of its own personas. Approvals never reach here —

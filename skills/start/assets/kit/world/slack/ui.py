@@ -17,6 +17,7 @@ import json
 import time
 from typing import TYPE_CHECKING
 
+from ..desktop import publish
 from ..types import StatusPhrases
 from .post import slack_call, thread_channel
 
@@ -261,6 +262,8 @@ class ToolTrail:
             self._in_flight.add(len(self.calls) - 1)
         line = (f"{self.phrases.working_text(self.count)} — `{label}`"
                 + (f" `{preview}`" if preview else ""))
+        publish(getattr(self.listener, "harness", None), "working", persona=self.identity,
+                tool=label, count=self.count, thread_ts=self.thread_ts)
         await self._reset_stall()
         if self.detail == "quiet":
             return
@@ -355,6 +358,8 @@ class ToolTrail:
         self._finished = True
         self._in_flight.clear()
         self._disarm_stall_timers()
+        publish(getattr(self.listener, "harness", None), "idle", persona=self.identity, ok=ok,
+                thread_ts=self.thread_ts)
         if self.count == 0:
             return
         if self.detail != "full":

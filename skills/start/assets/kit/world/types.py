@@ -1101,6 +1101,25 @@ class DiscordConfig:
 
 
 @dataclass
+class DesktopConfig:
+    """The desktop companion's loopback server (world/desktop/server.py).
+
+    Passing this to `Harness(desktop=...)` turns it on; None (the default) leaves the
+    harness exactly as it was. The server binds 127.0.0.1 only and writes its URL and
+    token to `.the-world/desktop.json`, which the desktop app reads."""
+
+    port: int = 0  # 0 → the OS picks a free port; the chosen one goes in desktop.json
+    # The desktop app's webview origins, for CORS. Tauri 2 serves its frontend from
+    # tauri://localhost on macOS and http://tauri.localhost on Windows; 1420 is
+    # `tauri dev`'s Vite server.
+    allowed_origins: tuple[str, ...] = (
+        "tauri://localhost", "http://tauri.localhost", "http://localhost:1420",
+    )
+    # Pins the token instead of a fresh one per start. Unset is the safer default.
+    token_env: str = "WORLD_DESKTOP_TOKEN"
+
+
+@dataclass
 class PluginMarketplace:
     """A git-backed Claude Code marketplace (a repo with `.claude-plugin/marketplace.json`
     and a `plugins/` tree, e.g. github.com/your-org/skill-registry) the harness

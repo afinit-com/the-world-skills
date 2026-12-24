@@ -12,8 +12,17 @@ import contextlib
 from typing import TYPE_CHECKING
 
 from .as_human import safe_payload, safe_text
-from .blocks import MAX_BLOCKS, fallback_text, has_text, plain_text, split_messages, text_blocks
+from .blocks import (
+    MAX_BLOCKS,
+    fallback_text,
+    has_text,
+    plain_text,
+    split_messages,
+    text_blocks,
+    visible_text,
+)
 from ..channels.base import posting_icon
+from ..desktop import hub_of, publish
 
 if TYPE_CHECKING:
     from slack_sdk.web.async_client import AsyncWebClient
@@ -178,9 +187,12 @@ class PostingMixin:
             return None
         text = safe_text(text, posting=True)
         channel = channel or self.channel_of(thread_ts)
+        reply_to = thread_ts
         if plain:
-            return await self._post_chunks(web, text, identity=identity, thread_ts=thread_ts,
-                                           channel=channel, unfurl=unfurl)
+            first_ts = await self._post_chunks(web, text, identity=identity, thread_ts=thread_ts,
+                                               channel=channel, unfurl=unfurl)
+            self._publish_say(text, ts=first_ts, thread_ts=reply_to, channel=channel, identity=identity)
+            return first_ts
         # Every post is Block Kit (world/slack/blocks.py): what a caller built is used as
         # given, and plain text is split into sections, a short first line set apart as
         # the headline. Buttons alone get the text above them, so a long text with an
@@ -216,7 +228,27 @@ class PostingMixin:
             )
             first_ts = first_ts or resp["ts"]
             thread_ts = thread_ts or resp["ts"]  # messages 2+ go into the same thread
+        # A caller's `text` beside its own blocks is only a notification fallback (cut, or
+        # in another markup), so what people read is taken from the blocks.
+        self._publish_say(text if from_text else visible_text(rendered), ts=first_ts,
+                          thread_ts=reply_to, channel=channel, identity=identity)
         return first_ts
+
+    def _publish_say(self, text: str, *, ts: str | None, thread_ts: str | None,
+                     channel: str | None, identity: str = "main") -> None:
+        """Tell the desktop companion what was just posted: once per post, whole, however
+        many Slack messages it took. Only new home-channel messages come here. An edit
+        (chat_update) changes a message the window already has, and a guest or relay
+        channel is someone else's.
+
+        A non-persona identity ("main") is the app's own voice, not a character: Slack
+        shows the app's name, so the window shows the harness's."""
+        if hub_of(self.harness) is None or channel != self.harness.slack.channel:
+            return
+        persona = self.harness.personas.get(identity)
+        publish(self.harness, "say", persona=identity,
+                display=persona.display if persona else self.harness.name,
+                text=safe_text(text, posting=True), ts=ts, thread_ts=thread_ts or ts)
 
     async def _post_chunks(self, web, text: str, *, identity: str, thread_ts: str | None,
                            channel: str, unfurl: bool) -> str | None:

@@ -37,6 +37,8 @@ SUPPORTED_PROVIDERS: tuple[str, ...] = ("claude", "codex") if _provider == "both
 DEFAULT_PROVIDER: str = "codex" if SUPPORTED_PROVIDERS == ("codex",) else "claude"
 # "slack", "discord", "both", or "none" (poll and schedule only, no conversation channel).
 CHANNEL: str = PROFILE.get("channel", "both")
+# Whether world/desktop/server.py was installed (install-kit.py --desktop on).
+DESKTOP: bool = PROFILE.get("desktop", "on") == "on"
 
 
 def reinstall_hint(**choice: str) -> str:

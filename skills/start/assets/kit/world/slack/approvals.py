@@ -26,6 +26,7 @@ from .approval_text import decision_from_text, relay_decision
 from .blocks import text_blocks
 from .post import slack_call, thread_approval_phrases, thread_channel, thread_language
 from .rules import LAST_HOP_NOTE, decision_note
+from ..desktop import publish_pending
 from ..process import approval_scope
 from ..process.ledger import LedgerFabricationError, append_ledger
 from ..types import ApprovalPhrases
@@ -188,6 +189,7 @@ class ApprovalMixin:
         })
         self.state["pending_approvals"] = self.state["pending_approvals"][-MAX_PENDING_APPROVALS:]
         self.save_state()
+        publish_pending(self.harness, self.state)
 
     async def on_approver_message(self, thread_ts: str, text: str, event: dict) -> bool:
         """A message authored by an approver. Returns True if it WAS a decision (and
@@ -268,6 +270,7 @@ class ApprovalMixin:
         meta.pop("pending_hop", None)
         meta.pop("hop_limit_notified", None)
         self.save_state()
+        publish_pending(self.harness, self.state)
 
         answered_summary = here[0].get("summary", "") if approved else ""
         await self._record_decision(thread_ts, {
@@ -418,14 +421,15 @@ class ApprovalMixin:
         The timer is the fallback, not the decision (see worktrees.sweep)."""
         if not self.web:
             return
-        await slack_call(self.web, "chat_postMessage",
-            channel=thread_channel(self, thread_ts),
+        channel = thread_channel(self, thread_ts)
+        question = (f"🧹 이 스레드의 워크트리 `{path}`(브랜치 `{branch}`)에 머지 안 된 작업이 "
+                    "있는데 7일째 조용하네요. 정리할까요? (3일 무응답이면 삭제됩니다)")
+        resp = await slack_call(self.web, "chat_postMessage",
+            channel=channel,
             thread_ts=thread_ts,
             text=f"워크트리 정리 확인: {path}",  # notification fallback
             blocks=[
-                {"type": "section", "text": {"type": "mrkdwn", "text": (
-                    f"🧹 이 스레드의 워크트리 `{path}`(브랜치 `{branch}`)에 머지 안 된 작업이 "
-                    "있는데 7일째 조용하네요. 정리할까요? (3일 무응답이면 삭제됩니다)")}},
+                {"type": "section", "text": {"type": "mrkdwn", "text": question}},
                 {"type": "actions", "elements": [
                     {"type": "button", "action_id": "world_wt_keep",
                      "text": {"type": "plain_text", "text": "🌿 보존"}, "value": path},
@@ -434,6 +438,7 @@ class ApprovalMixin:
                 ]},
             ],
         )
+        self._publish_say(question, ts=resp.get("ts"), thread_ts=thread_ts, channel=channel)
 
     async def _on_worktree_button(self, action_id: str, path: str, resolve_buttons) -> None:
         """Keep or remove the worktree a cleanup ask was posted for.
@@ -511,8 +516,9 @@ class ApprovalMixin:
         text = ph.hop_request.format(
             n=n, mention=mention, from_name=from_name, to_name=to_name, summary=summary,
         )
-        await slack_call(self.web, "chat_postMessage",
-            channel=thread_channel(self, thread_ts),
+        channel = thread_channel(self, thread_ts)
+        resp = await slack_call(self.web, "chat_postMessage",
+            channel=channel,
             thread_ts=thread_ts,
             text=text,
             blocks=[
@@ -527,6 +533,7 @@ class ApprovalMixin:
                 ]},
             ],
         )
+        self._publish_say(text, ts=resp.get("ts"), thread_ts=thread_ts, channel=channel)
 
     async def _on_hop_button(
         self, allow: bool, thread_ts: str, msg: dict, msg_ts: str, clicker: str
@@ -729,6 +736,7 @@ class ApprovalMixin:
         # Spend the ask BEFORE the first await: a double click arrives as two events, and
         # the second must find nothing to decide (the Discord gateway does the same).
         self.state["pending_approvals"] = [p for p in pending if p is not entry]
+        publish_pending(self.harness, self.state)
         language = entry.get("lang") or thread_language(self, thread_ts)
         ph = thread_approval_phrases(self, language=language)
         await resolve_buttons(

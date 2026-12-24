@@ -385,10 +385,12 @@ for rel in files:
                              {"os": "windows", "provider": "codex", "channel": "slack"})
             for absent in ("world/runners/claude.py", "world/process/plugins.py",
                            "world/discord", "world/channels/discord.py",
-                           "bin/discord-setup.py", "docs/discord.md", ".claude"):
+                           "bin/discord-setup.py", "docs/discord.md", ".claude",
+                           "world/desktop/server.py", "docs/desktop.md"):
                 self.assertFalse((target / absent).exists(), absent)
             for present in ("world/runners/codex.py", "world/tools/windows_pipe.py",
-                            "bin/codex-spike.py", "bin/slack-provision.py"):
+                            "bin/codex-spike.py", "bin/slack-provision.py",
+                            "world/desktop/hub.py"):
                 self.assertTrue((target / present).exists(), present)
             # Seeded files say nothing about what the profile left out.
             example = (target / "env" / "harness.env.example").read_text()
@@ -414,12 +416,13 @@ for rel in files:
 import argparse, asyncio, os, sys
 sys.path.insert(0, os.getcwd())
 import world
-from world import Agent, Harness, PollTrigger, DiscordConfig
+from world import Agent, Harness, PollTrigger, DiscordConfig, DesktopConfig
 assert all(m.__file__.startswith(os.getcwd()) for n, m in sys.modules.items()
            if n == "world" or n.startswith("world.") and getattr(m, "__file__", None))
 h = Harness(name="w", home=os.getcwd())
 assert h.provider == "codex" and h.agent_runner().provider == "codex"
-for kwargs, flag in ((dict(provider="claude"), "--provider"), (dict(discord=DiscordConfig()), "--channel discord")):
+for kwargs, flag in ((dict(provider="claude"), "--provider"), (dict(discord=DiscordConfig()), "--channel discord"),
+                     (dict(desktop=DesktopConfig()), "--desktop on")):
     try:
         Harness(name="x", home=os.getcwd(), **kwargs)
     except ValueError as e:
@@ -450,6 +453,20 @@ assert os.path.isfile(".the-world/agent-scope.json") and not os.path.exists(".cl
             self.assertFalse((target / "world" / "discord").exists())
             self.assertFalse((target / "docs" / "discord.md").exists())
             self.assertTrue((target / "world" / "runners" / "claude.py").is_file())
+
+    def test_the_desktop_server_is_installed_only_when_asked_for(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "harness"
+            server, hub, doc = (target / rel for rel in (
+                "world/desktop/server.py", "world/desktop/hub.py", "docs/desktop.md"))
+            self.install(target)
+            self.assertEqual((server.exists(), doc.exists(), hub.is_file()), (False, False, True))
+            self.install(target, "--desktop", "on")
+            self.assertTrue(server.is_file() and doc.is_file())
+            self.install(target)  # an upgrade keeps it
+            self.assertTrue(server.is_file() and doc.is_file())
+            self.install(target, "--desktop", "off")
+            self.assertEqual((server.exists(), doc.exists(), hub.is_file()), (False, False, True))
 
     def test_a_kit_checkout_without_a_profile_keeps_everything(self) -> None:
         from world import profile
