@@ -21,7 +21,17 @@ from .as_human import normalize_message, safe_text
 from .blocks import context as context_block
 from .blocks import divider, fields, header, quiet_broadcasts, section, text_blocks
 from .post import note_guest_thread, thread_approval_phrases, thread_channel
-from .rules import RULES_TEMPLATE, pre_approved_clause, slack_mrkdwn, split_approval_request
+from .rules import (
+    NEWEST_MISSING,
+    RULES_TEMPLATE,
+    TRANSCRIPT_UNAVAILABLE,
+    clip,
+    clip_message,
+    earlier_omitted,
+    pre_approved_clause,
+    slack_mrkdwn,
+    split_approval_request,
+)
 from .run_footer import footer_context, run_fields
 from .ui import EMOJI_DONE, EMOJI_ERROR, EMOJI_QUEUED, EMOJI_WORKING, ToolTrail
 from ..context import current_asker, set_current_asker
@@ -39,6 +49,11 @@ if TYPE_CHECKING:
 
 TRANSCRIPT_TURNS = 15
 TRANSCRIPT_CHARS = 400
+# conversations.replies returns the oldest message first, so a thread's newest messages are
+# on its last page. 200 is the page size Slack recommends; the page bound keeps one turn
+# from reading an endless thread.
+TRANSCRIPT_PAGE = 200
+TRANSCRIPT_MAX_PAGES = 5
 
 
 FINDING_MAX_BYTES = 60_000  # a finding that big is a bug in the agent, not a message to send
@@ -430,16 +445,17 @@ class MentionMixin:
         exclude_ts: str = "",
         channel: str | None = None,
     ) -> str:
+        """The thread's newest `limit` messages, oldest first, each cut to
+        TRANSCRIPT_CHARS. Whatever is left out, cut or unread is marked in the text
+        (rules.earlier_omitted and its neighbours)."""
         if not self.web:
             return ""
-        try:
-            resp = await self.web.conversations_replies(
-                channel=channel or thread_channel(self, thread_ts), ts=thread_ts, limit=max(limit, 30)
-            )
-        except Exception:  # noqa: BLE001 — context seed only, never fatal
-            return ""
+        messages, newest_missing = await self._thread_messages(
+            thread_ts, channel or thread_channel(self, thread_ts))
+        if newest_missing and not messages:
+            return TRANSCRIPT_UNAVAILABLE
         lines = []
-        for m in resp.get("messages", []):
+        for m in messages:
             normalized = normalize_message(self, m)
             if normalized is None:
                 continue
@@ -470,8 +486,34 @@ class MentionMixin:
                 who = f"{bot_name} ({raw_user})" if bot_name else raw_user
             body = (m.get("text") or "").strip()
             if body:
-                lines.append(f"[{who}] {body[:TRANSCRIPT_CHARS]}")
-        return "\n".join(lines[-limit:])
+                lines.append(f"[{who}] {clip_message(body, TRANSCRIPT_CHARS)}")
+        shown = lines[-limit:]
+        if len(lines) > limit:
+            shown.insert(0, earlier_omitted(len(lines) - limit))
+        if newest_missing:
+            shown.append(NEWEST_MISSING)
+        return "\n".join(shown)
+
+    async def _thread_messages(self, thread_ts: str, channel: str | None) -> tuple[list[dict], bool]:
+        """(messages oldest first, whether newer ones were left unread). Follows the
+        cursor for at most TRANSCRIPT_MAX_PAGES. A failed read is never fatal, as this
+        only gives a turn its context: the pages already read are kept."""
+        messages: dict[str, dict] = {}  # by ts: every page can repeat the thread's first message
+        cursor = ""
+        try:
+            for _ in range(TRANSCRIPT_MAX_PAGES):
+                resp = await self.web.conversations_replies(
+                    channel=channel, ts=thread_ts, limit=TRANSCRIPT_PAGE,
+                    **({"cursor": cursor} if cursor else {}),
+                )
+                for m in resp.get("messages", []):
+                    messages.setdefault(m.get("ts", ""), m)
+                cursor = (resp.get("response_metadata") or {}).get("next_cursor", "")
+                if not cursor:
+                    return list(messages.values()), False
+        except Exception as exc:  # noqa: BLE001 — see the docstring
+            self.harness.log(f"could not read thread {thread_ts} to its end: {exc!r}")
+        return list(messages.values()), True
 
     async def _gated_write_tools(self, persona: "Persona", thread_ts: str) -> list:
         """Persona.mention_tools is the write-capable set by convention (Harness.
@@ -694,7 +736,7 @@ class MentionMixin:
             # and grabbed its own).
             parts.append(f"원본 채널({origin_channel})의 대화 (실제 화자 ID 포함):\n{origin_transcript}")
         if note:
-            # A one-line harness notice about THIS turn (today only rules.LAST_HOP_NOTE),
+            # A harness notice about THIS turn (rules.LAST_HOP_NOTE, rules.decision_note),
             # next to the message it qualifies.
             parts.append(note)
         parts.append(f"방금 온 메시지:\n{text}")
@@ -859,7 +901,7 @@ class MentionMixin:
         if turn.failed:
             await self.post(
                 phrases.turn_failed.format(status=turn.result.status)
-                + redact(turn.result.result_text)[:300],
+                + clip(redact(turn.result.result_text), 300),
                 identity=identity, thread_ts=thread_ts,
                 context=self._footer(run_fields(turn.result)),
             )
@@ -997,7 +1039,7 @@ class MentionMixin:
         if turn.failed:
             await self.post(
                 phrases.relay_failed.format(status=turn.result.status)
-                + redact(turn.result.result_text)[:300],
+                + clip(redact(turn.result.result_text), 300),
                 identity=identity,
             )
             return

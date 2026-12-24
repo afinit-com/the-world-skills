@@ -89,7 +89,8 @@ def enforce_completion(
         return replace(
             result,
             status="blocked",
-            result_text=f"permission denials: {denied} | {result.result_text[:1000]}",
+            # Whole: a mention turn still reads its approval request off the end of this.
+            result_text=f"permission denials: {denied} | {result.result_text}",
         )
     if before is not None and not wrote:
         return replace(

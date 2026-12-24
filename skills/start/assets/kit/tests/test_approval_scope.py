@@ -6,8 +6,11 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
+from tests.test_state_and_approval import FakeApprovalGateway
 from world.process import approval_scope
+from world.slack.approval_text import relay_decision
 from world.slack.approvals import ApprovalMixin
 from world.toolkit import make_approval_gated, result, tool
 
@@ -114,15 +117,86 @@ class GateTests(unittest.TestCase):
         self.assertFalse(listener.thread_approved("T"))
 
     def test_an_unpinned_grant_behaves_as_before(self) -> None:
-        """Granted before this check existed, or with no worktree to pin against."""
-        listener = _Listener(Path(tempfile.mkdtemp()))
-        listener.state["approved_threads"]["T"] = {"by": "U1"}
+        """With no worktree to pin against, an old grant and a new one both stand."""
+        for grant in ({"by": "U1"}, {"by": "U1", "scope_hash": ""}):
+            listener = _Listener(Path(tempfile.mkdtemp()))
+            listener.state["approved_threads"]["T"] = grant
+            self.assertTrue(listener.thread_approved("T"))
+
+    def test_work_written_after_an_approval_with_nothing_to_pin_is_allowed(self) -> None:
+        root = _repo()
+        listener = _Listener(root)
+        listener._open_grant("T", "U1", {"summary": "add a migration"})
+        self.assertEqual("", listener.state["approved_threads"]["T"]["scope_hash"])
+        (root / "m.sql").write_text("ALTER TABLE t ADD COLUMN c STRING;")
         self.assertTrue(listener.thread_approved("T"))
+
+    def test_an_old_grant_without_a_hash_is_dropped_when_files_are_changed(self) -> None:
+        root = _repo()
+        (root / "m.sql").write_text("ALTER TABLE t ADD COLUMN c STRING;")
+        listener = _Listener(root)
+        listener.state["approved_threads"]["T"] = {"by": "U1"}
+        self.assertFalse(listener.thread_approved("T"))
+        self.assertNotIn("T", listener.state["approved_threads"])
+        self.assertIn("without a record of the files", listener.last_refusal("T"))
 
     def test_no_grant_is_still_just_no(self) -> None:
         listener = _Listener(_repo())
         self.assertFalse(listener.thread_approved("T"))
         self.assertEqual("", listener.last_refusal("T"))
+
+
+class MessageApprovalTests(unittest.IsolatedAsyncioTestCase):
+    """An approval typed by a person or relayed by a bot pins the files like a click."""
+
+    def setUp(self) -> None:
+        self.root = _repo()
+        self.target = self.root / "m.sql"
+        self.target.write_text("ALTER TABLE t ADD COLUMN c STRING;")
+        raw = tempfile.TemporaryDirectory()
+        self.addCleanup(raw.cleanup)
+        self.gateway = FakeApprovalGateway(Path(raw.name))
+        self.gateway.state["worktrees"] = {str(self.root): {"thread_ts": "t"}}
+        self.ran = 0
+
+        @tool("apply", "applies the migration", {})
+        async def apply(_args: dict) -> dict:
+            self.ran += 1
+            return result(0, "applied")
+
+        self.gated = make_approval_gated(
+            apply, is_approved=lambda: self.gateway.thread_approved("t"),
+            consume=lambda: self.gateway.consume_thread_approval("t"),
+            refusal=lambda: self.gateway.last_refusal("t"),
+        )
+
+    async def approve(self, how: str) -> None:
+        if how == "typed":
+            text, event = "approve", {"user": "U1"}
+        else:
+            text = relay_decision(True, "t", "1700000000.000100")
+            event = {"user": "U2", "bot_id": "B2"}
+        self.assertTrue(await self.gateway.on_approver_message("t", text, event))
+
+    async def test_a_file_changed_after_the_approval_stops_the_tool(self) -> None:
+        for how in ("typed", "relayed"):
+            with self.subTest(how), patch.dict("os.environ", {"RELAY_SECRET": "example-secret"}):
+                self.setUp()
+                await self.approve(how)
+                self.target.write_text("DROP TABLE t;")
+                res = await self.gated.handler({})
+                self.assertTrue(res["is_error"])
+                self.assertIn("changed after the approval", res["content"][0]["text"])
+                self.assertEqual(0, self.ran)
+
+    async def test_unchanged_files_let_the_tool_run_once(self) -> None:
+        for how in ("typed", "relayed"):
+            with self.subTest(how), patch.dict("os.environ", {"RELAY_SECRET": "example-secret"}):
+                self.setUp()
+                await self.approve(how)
+                self.assertFalse((await self.gated.handler({})).get("is_error"))
+                self.assertTrue((await self.gated.handler({}))["is_error"])
+                self.assertEqual(1, self.ran)
 
 
 class RefusalMessageTests(unittest.IsolatedAsyncioTestCase):

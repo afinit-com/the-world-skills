@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 from .approval_text import decision_from_text, relay_decision
 from .blocks import text_blocks
 from .post import slack_call, thread_approval_phrases, thread_channel, thread_language
-from .rules import LAST_HOP_NOTE
+from .rules import LAST_HOP_NOTE, decision_note
 from ..process import approval_scope
 from ..process.ledger import LedgerFabricationError, append_ledger
 from ..types import ApprovalPhrases
@@ -246,24 +246,18 @@ class ApprovalMixin:
             self.harness.log(f"approval message in thread {thread_ts} answered no pending ask — ignored")
             return True
 
-        grants = self.state.setdefault("approved_threads", {})
         if approved:
             # One 승인 answers one ask: the oldest still open. This used to drop EVERY
             # pending entry in the thread while opening a single (single-use) grant, so a
             # thread holding two asks silently lost one — the approver answered once and
             # both questions disappeared.
             answered = here[0]
-            grants[thread_ts] = {
-                "by": author,
-                "at": time.time(),
-                "summary": answered.get("summary", "")[:300],
-                "ask_msg_ts": answered.get("msg_ts", ""),
-            }
+            self._open_grant(thread_ts, author, answered)
             self.state["pending_approvals"] = [p for p in pending if p is not answered]
         else:
             # A denial closes the whole thread's asks, and clears any grant — including
             # one this thread never legitimately earned.
-            grants.pop(thread_ts, None)
+            self.state.get("approved_threads", {}).pop(thread_ts, None)
             self.state["pending_approvals"] = [
                 p for p in pending if p.get("thread_ts") != thread_ts
             ]
@@ -304,7 +298,9 @@ class ApprovalMixin:
         # requester to resume and no grant, so its write tool stays refused — it can only
         # reply, which is exactly the intended behavior.
         resume_persona = (here[0].get("requester") if approved else None) or meta.get("persona")
+        # An approval answers the oldest ask; a denial closed all of them.
         await self._handle_mention(thread_ts, text, event, resume_persona,
+                                   note=decision_note(approved, here[:1] if approved else here),
                                    language=language or None)
         return True
 
@@ -332,6 +328,24 @@ class ApprovalMixin:
                 return Path(path)
         return None
 
+    def _open_grant(self, thread_ts: str, by: str, ask: dict) -> None:
+        """Write the grant for one approved ask. Every approval goes through here, by
+        button, typed or relayed, on Slack and on Discord, so none can be left unpinned.
+
+        The files are pinned as they are when the DECISION arrives. Anything computed
+        earlier would miss edits made while the approver was reading. `scope_hash` is
+        always written, and "" means there was nothing to pin: the thread has no worktree,
+        or nothing in it had changed yet (thread_approved says what that allows)."""
+        scope_hash, scope_files = approval_scope.fingerprint(self.thread_worktree(thread_ts))
+        self.state.setdefault("approved_threads", {})[thread_ts] = {
+            "by": by,
+            "at": time.time(),
+            "summary": ask.get("summary", "")[:300],
+            "ask_msg_ts": ask.get("msg_ts", ""),
+            "scope_hash": scope_hash,
+            "scope_files": scope_files[:50],
+        }
+
     def thread_approved(self, thread_ts: str) -> bool:
         """Has the approver granted an approval that still covers what is about to run?
 
@@ -344,31 +358,43 @@ class ApprovalMixin:
         next call — after the files settle back or after another edit — find a grant the
         approver never gave for that content. Re-asking costs one click; a silently
         widened approval costs whatever the tool does.
+
+        Two kinds of grant carry no fingerprint, and they are treated differently:
+          `scope_hash` is ""  — there was nothing to pin when it was approved. It stands:
+              most gated tools (a ticket edit, a post) touch no file, and work that is
+              approved first and written afterwards has no files to compare yet.
+          no `scope_hash` key — stored by a version that did not pin typed and relayed
+              approvals. It stands only while the worktree has no changed files. With
+              changed files nobody can say whether they are the approved ones, so the
+              grant is dropped and the approver is asked once more.
         """
         grant = self.state.get("approved_threads", {}).get(thread_ts)
         if grant is None:
             self._refusals.pop(thread_ts, None)
             return False
 
-        approved_hash = grant.get("scope_hash", "")
-        if not approved_hash:
-            # Granted before this check existed, or granted with no worktree to pin.
-            # Behaves exactly as it did before — an unpinned grant is not a stale one.
+        approved_hash = grant.get("scope_hash")
+        if approved_hash == "":
             return True
 
         current, _files = approval_scope.fingerprint(self.thread_worktree(thread_ts))
-        if current == approved_hash:
+        if current == (approved_hash or ""):
             return True
 
         self.state.get("approved_threads", {}).pop(thread_ts, None)
-        self._refusals[thread_ts] = (
-            "the approved files changed after the approval, so that grant no longer "
-            "covers what you are about to do"
-        )
-        self.harness.log(
-            f"approval for thread {thread_ts} went stale (worktree changed after the "
-            f"grant) — re-asking is required"
-        )
+        if approved_hash:
+            self._refusals[thread_ts] = (
+                "the approved files changed after the approval, so that grant no longer "
+                "covers what you are about to do"
+            )
+            why = "worktree changed after the grant"
+        else:
+            self._refusals[thread_ts] = (
+                "that approval was stored without a record of the files it covers, so it "
+                "cannot be matched to the files changed now"
+            )
+            why = "stored by an older version without a file fingerprint"
+        self.harness.log(f"approval for thread {thread_ts} went stale ({why}) — re-asking is required")
         self.save_state()
         return False
 
@@ -719,22 +745,10 @@ class ApprovalMixin:
         # to go back to). Granting on the value would leave the dedicated-channel
         # thread — the one whose gated tools are actually blocked — still refused,
         # while writing a grant onto a foreign thread nothing ever reads.
-        grants = self.state.setdefault("approved_threads", {})
         if approved:
-            # Pin the grant to the files as they are AT THE MOMENT OF THE CLICK. Anything
-            # computed earlier would miss edits made while the approver was reading.
-            scope_hash, scope_files = approval_scope.fingerprint(
-                self.thread_worktree(thread_ts)
-            )
-            grants[thread_ts] = {
-                "by": clicker,
-                "at": time.time(),
-                "summary": entry.get("summary", "")[:300],
-                "scope_hash": scope_hash,
-                "scope_files": scope_files[:50],
-            }
+            self._open_grant(thread_ts, clicker, entry)
         else:
-            grants.pop(thread_ts, None)
+            self.state.get("approved_threads", {}).pop(thread_ts, None)
         self.save_state()
 
         # value is "channel:thread_ts|requester" (post_approval_buttons); for a
@@ -808,4 +822,5 @@ class ApprovalMixin:
             # origin persona replies, as before.
             resume = (requester if approved else None) or meta.get("persona")
             await self._handle_mention(thread_ts, note, {"ts": "", "user": clicker}, resume,
+                                       note=decision_note(approved, [entry]),
                                        language=language or None)

@@ -34,7 +34,7 @@ Shared with Slack rather than re-implemented (the channel-neutral parts):
   run_agent_oneshot, record_result_usage, pending_approvals_snippet,
   split_approval_request, pre_approved_clause, make_approval_gated, format_run_footer,
   ApprovalPhrases, and — verbatim, borrowed as functions — ApprovalMixin's grant
-  bookkeeping (thread_approved with its worktree-hash pin, consume_thread_approval,
+  bookkeeping (_open_grant and thread_approved with the worktree-hash pin, consume_thread_approval,
   last_refusal, thread_worktree, _record_decision). Grants live in the same
   state["approved_threads"] / state["pending_approvals"] shapes, keyed by Discord thread id.
 
@@ -67,6 +67,11 @@ from ..slack.post import thread_approval_phrases
 from ..slack.rules import (
     LAST_HOP_NOTE_UNATTENDED,
     SKILL_RULE,
+    TRANSCRIPT_UNAVAILABLE,
+    clip,
+    clip_message,
+    decision_note,
+    earlier_omitted,
     pre_approved_clause,
     split_approval_request,
 )
@@ -81,6 +86,7 @@ if TYPE_CHECKING:
 DISCORD_LIMIT = 2000          # Discord rejects message content over 2000 characters
 TRANSCRIPT_TURNS = 15
 TRANSCRIPT_CHARS = 400
+HISTORY_LIMIT = 30  # messages asked for; more than TRANSCRIPT_TURNS, since empty ones are skipped
 MAX_HOPS = 4  # handoffs per thread until a human speaks again (Slack's MAX_BOT_HOPS)
 APPROVE_ID = "world_approve"
 DENY_ID = "world_deny"
@@ -162,8 +168,11 @@ class Transport(Protocol):
 
 DISCORD_RULES = """
 You are {persona_flavor}{voice}
-You are answering inside a single Discord thread that IS this conversation's full
-context. You have NO built-in tools — no Read, no Write, no Bash. Everything you can do
+You are answering inside a single Discord thread. Its recent messages are below. A
+"harness note" there marks messages left out, a message cut short, or a history that
+could not be read: you are not seeing all of it then, so say what is missing instead of
+guessing what it said.
+You have NO built-in tools — no Read, no Write, no Bash. Everything you can do
 is in your tool list, each one already scoped to what it may touch.
 Rules (non-negotiable):
 - Investigation, diagnosis, and proposals are free. Any real side-effect (posting
@@ -173,7 +182,8 @@ Rules (non-negotiable):
 - When you need a yes/no decision before a side-effect, do NOT ask in prose. Give a short
   decision brief (what, why, main risk, your recommendation), then end your final message
   with exactly one line: `APPROVAL_REQUEST: <the action, one line>` — the harness renders
-  it as Approve/Deny buttons. Then stop; the decision comes back as your next message.
+  it as Approve/Deny buttons. Then stop; the decision comes back as your next message,
+  with a harness note quoting the request it answers.
 {handoff}
 - The harness is not yours to reconfigure: never propose changes to settings,
   allowlists, hooks, or harness code — not even via APPROVAL_REQUEST.
@@ -197,6 +207,7 @@ class DiscordGateway:
     # on every decision) cannot drift between the two channels.
     _refusals = _Grants._refusals
     thread_worktree = _Grants.thread_worktree
+    _open_grant = _Grants._open_grant
     thread_approved = _Grants.thread_approved
     last_refusal = _Grants.last_refusal
     consume_thread_approval = _Grants.consume_thread_approval
@@ -390,15 +401,22 @@ class DiscordGateway:
 
     async def _transcript(self, thread_id: str, exclude_id: str) -> str:
         try:
-            history = await self._transport.history(thread_id, max(TRANSCRIPT_TURNS, 30))
-        except Exception:  # noqa: BLE001 — context seed only, never fatal
-            return ""
+            history = await self._transport.history(thread_id, HISTORY_LIMIT)
+        except Exception as exc:  # noqa: BLE001 — context seed only, never fatal
+            self.harness.log(f"could not read discord thread {thread_id}: {exc!r}")
+            return TRANSCRIPT_UNAVAILABLE
         me = self.harness.main_persona.key
         lines = [
-            f"[{me if h.is_self else h.author_id}] {h.content.strip()[:TRANSCRIPT_CHARS]}"
+            f"[{me if h.is_self else h.author_id}] "
+            f"{clip_message(h.content.strip(), TRANSCRIPT_CHARS)}"
             for h in history if h.content.strip()
         ]
-        return "\n".join(lines[-TRANSCRIPT_TURNS:])
+        shown = lines[-TRANSCRIPT_TURNS:]
+        # The transport returns the newest messages. A full page means there may be older
+        # ones it did not return, so no count is given.
+        if len(lines) > TRANSCRIPT_TURNS or len(history) >= HISTORY_LIMIT:
+            shown.insert(0, earlier_omitted())
+        return "\n".join(shown)
 
     def _approver_label(self) -> str:
         approver = self.config.approver
@@ -554,7 +572,7 @@ class DiscordGateway:
             phrases = self.harness.status_phrases_for(identity, language=language)
             await self.post(
                 phrases.turn_failed.format(status=result.status)
-                + redact(result.result_text)[:300],
+                + clip(redact(result.result_text), 300),
                 identity=identity, thread_ts=thread_id,
             )
             return
@@ -668,21 +686,23 @@ class DiscordGateway:
         ph = thread_approval_phrases(self, language=language)
         _hash, files = approval_scope.fingerprint(self.thread_worktree(thread_id))
         scope_line = approval_scope.describe(files, ph)
+        summary = clip(summary, 1500)  # before the file list, which must stay visible
         if scope_line:
             summary = f"{summary}\n{scope_line}"
         approver = self.config.approver
         text = ph.request_fallback.format(
             mention=f"<@{approver}> " if approver else "",
-            name=self.harness.main_persona.display, summary=summary[:1500],
+            name=self.harness.main_persona.display, summary=summary,
         )
         mid = await self._transport.send(
-            thread_id, text[:DISCORD_LIMIT],
+            thread_id, clip(text, DISCORD_LIMIT),
             buttons=[(APPROVE_ID, ph.approve_button, "success"),
                      (DENY_ID, ph.reject_button, "danger")],
         )
         self.state.setdefault("pending_approvals", []).append({
             "msg_ts": mid, "thread_ts": thread_id, "requester": requester or
-            self.harness.main_persona.key, "summary": summary[:300], "ts": time.time(),
+            self.harness.main_persona.key, "summary": summary[:300],
+            "request_summary": summary, "ts": time.time(),
             "channel": "discord", "lang": language,
         })
         self.state["pending_approvals"] = self.state["pending_approvals"][-MAX_PENDING_APPROVALS:]
@@ -722,15 +742,10 @@ class DiscordGateway:
         await click.resolve(
             (ph.resolved_approved if approved else ph.resolved_rejected).format(who=click.user_id)
         )
-        grants = self.state.setdefault("approved_threads", {})
         if approved:
-            scope_hash, scope_files = approval_scope.fingerprint(self.thread_worktree(thread_id))
-            grants[thread_id] = {
-                "by": click.user_id, "at": time.time(), "summary": entry.get("summary", "")[:300],
-                "scope_hash": scope_hash, "scope_files": scope_files[:50],
-            }
+            self._open_grant(thread_id, click.user_id, entry)
         else:
-            grants.pop(thread_id, None)
+            self.state.get("approved_threads", {}).pop(thread_id, None)
         self.save_state()
         await self._record_decision(thread_id, {
             "kind": "button", "decision": "approved" if approved else "denied",
@@ -743,6 +758,7 @@ class DiscordGateway:
         note = ph.resume_approved if approved else ph.resume_rejected
         await self._handle_turn(thread_id, note, asker=click.user_id,
                                 identity=entry.get("requester") or None,
+                                note=decision_note(approved, [entry]),
                                 language=language or None)
 
 

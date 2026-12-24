@@ -123,8 +123,9 @@ class FakeApprovalGateway(ApprovalMixin):
     async def _record_decision(self, thread_ts, entry):
         self.decision = (thread_ts, entry)
 
-    async def _handle_mention(self, thread_ts, text, event, identity, *, language=None):
+    async def _handle_mention(self, thread_ts, text, event, identity, *, note="", language=None):
         self.resumed.append(identity)
+        self.note = note
 
 
 class SlackApprovalContractTests(unittest.IsolatedAsyncioTestCase):
