@@ -312,6 +312,12 @@ def has_text(blocks: Sequence[dict]) -> bool:
 
 def plain_text(blocks: Sequence[dict]) -> str:
     """A readable plain rendering of `blocks`, for a message's `text` fallback."""
+    return fallback_text(visible_text(blocks))
+
+
+def visible_text(blocks: Sequence[dict]) -> str:
+    """Every word `blocks` show, in order and uncut, as mrkdwn lines. Buttons and
+    dividers have none."""
     lines: list[str] = []
     for block in blocks:
         kind = block.get("type")
@@ -321,7 +327,7 @@ def plain_text(blocks: Sequence[dict]) -> str:
             lines += [cell.get("text", "").replace("\n", ": ", 1) for cell in block.get("fields", [])]
         elif kind == "context":
             lines += [e.get("text", "") for e in block.get("elements", []) if e.get("text")]
-    return fallback_text("\n".join(line for line in lines if line.strip()))
+    return "\n".join(line for line in lines if line.strip())
 
 
 _USER_MENTION = re.compile(r"<@[A-Z0-9]+(?:\|[^>]*)?>")
@@ -359,5 +365,5 @@ def split_messages(blocks: Sequence[dict], limit: int = MAX_BLOCKS) -> list[list
 __all__ = [
     "MAX_BLOCKS", "SECTION_CHARS", "actions", "bullets", "card", "context", "divider",
     "fields", "has_text", "header", "link_button", "plain_text", "section",
-    "split_messages", "text_blocks",
+    "split_messages", "text_blocks", "visible_text",
 ]

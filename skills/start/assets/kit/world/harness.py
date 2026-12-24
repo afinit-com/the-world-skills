@@ -23,15 +23,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Awaitable, Callable
 
+from .desktop import bash_conflict
 from .env import load_harness_env
 from .process.orchestrator import poll_loop
 from .process.runlog import RUN_LOG_MAX_BYTES
 from .process.scheduler import Scheduler, scheduler_loop
 from .process.state import load_state, save_state
-from .profile import CHANNEL, DEFAULT_PROVIDER, SUPPORTED_PROVIDERS, reinstall_hint
+from .profile import CHANNEL, DEFAULT_PROVIDER, DESKTOP, SUPPORTED_PROVIDERS, reinstall_hint
 from .types import (
     Agent,
     ApprovalPhrases,
+    DesktopConfig,
     DiscordConfig,
     MentionTrigger,
     Persona,
@@ -140,6 +142,7 @@ class Harness:
         codex_model: str | None = None,
         channel=None,
         relationships: list[Relationship] | None = None,
+        desktop: DesktopConfig | None = None,
     ) -> None:
         # The env file is already loaded — `import world` did it (see this package's
         # __init__, and why it must happen there rather than here). This call is
@@ -154,6 +157,18 @@ class Harness:
         # EXPERIMENTAL (docs/discord.md). Set → the Discord gateway replaces the Slack
         # listener for this process; None (the default) leaves Slack exactly as it was.
         self.discord = discord
+        # The desktop companion (world/desktop). Set → a loopback server streams what the
+        # personas say to a desktop window; None (the default) opens no port. The hub
+        # exists whenever this is set, so the Slack path can publish before the server
+        # is up.
+        if desktop is not None and not DESKTOP:
+            raise ValueError(f"desktop=: {reinstall_hint(desktop='on')}")
+        self.desktop = desktop
+        self.desktop_hub = None
+        if desktop is not None:
+            from .desktop import DesktopHub
+
+            self.desktop_hub = DesktopHub()
         self.main_persona = main_persona or Persona(key="main", display=name)
         # Posting identities do not always have an agent of their own. Deterministic
         # tick tasks and approval-only responders may still need distinct identities,
@@ -308,7 +323,13 @@ class Harness:
         for agent in agents:
             if any(a.name == agent.name for a in self.agents):
                 raise ValueError(f"duplicate agent name: {agent.name}")
+            self._refuse_desktop_with_bash(agent)
             self.agents.append(agent)
+
+    def _refuse_desktop_with_bash(self, *agents: Agent) -> None:
+        conflict = bash_conflict(self, agents)
+        if conflict:
+            raise ValueError(conflict)
 
     def tick_task(self, interval: str | int, name: str | None = None):
         def deco(fn):
@@ -659,9 +680,25 @@ class Harness:
         self.preflight_mutates()
         self.preflight_announce()
 
+    def _start_desktop(self, state: dict, args, stop: asyncio.Event,
+                       listener=None) -> asyncio.Task | None:
+        """The desktop companion's loopback server, when configured. Not for a dry run or
+        a single tick: a window attached to a process about to exit would only see it go."""
+        if self.desktop is None or args.dry_run or args.once:
+            return None
+        from .desktop.server import DesktopServer
+
+        server = DesktopServer(self, state, self.desktop_hub, listener)
+        return asyncio.create_task(server.start(stop))
+
     async def _main_async(self, args) -> None:
         # Slack remains the first channel adapter, but importing world or constructing a
         # core-only harness must not require slack-sdk.
+        #
+        # register() has refused this already, unless `desktop` or an agent was changed
+        # after it. --once and --dry-run open no port, but are refused as well: another
+        # process of this harness may be serving the window right now.
+        self._refuse_desktop_with_bash(*self.agents)
         self._preflight()
 
         # Sync plugin marketplaces once at startup so the very first tick already has them,
@@ -742,6 +779,7 @@ class Harness:
             # degrade: it says "I found no harness.env" instead of implying you meant it.
             f"env={self._env_file.name if self._env_file else 'none'}"
         )
+        desktop_task = self._start_desktop(state, args, stop, listener if use_slack else None)
         scheduler = Scheduler(self, state, listener if use_slack else None)
         # --once means one tick, so the queue is drained explicitly after it rather than
         # by a loop that stop.set() would end before it ever ran a pass.
@@ -758,6 +796,9 @@ class Harness:
             if scheduler_task:
                 with contextlib.suppress(asyncio.CancelledError, Exception):  # noqa: BLE001
                     await scheduler_task
+            if desktop_task:
+                with contextlib.suppress(asyncio.CancelledError, Exception):  # noqa: BLE001
+                    await desktop_task
             if listener_task:
                 listener_task.cancel()
                 # CancelledError is a BaseException, so it needs naming alongside

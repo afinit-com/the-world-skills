@@ -9,12 +9,14 @@ hooks get registered without clobbering a settings.json that was already there.
 
     python3 install-kit.py <target-dir> --provider claude|codex|both
                            [--os auto|windows|macos|linux] [--channel slack|discord|both|none]
+                           [--desktop on|off]
     (on Windows: `python`, where `python3` may be absent or a Store stub)
 
-The three choices are recorded in `project-profile.json` and only what they need is
-copied: a Codex-only harness gets no Claude runner or hooks, a Slack-only one no Discord
-gateway. A re-run without a flag keeps what the profile already says, so an upgrade does
-not quietly widen or narrow a harness. world/profile.py reads the same file at runtime.
+The choices are recorded in `project-profile.json` and only what they need is copied: a
+Codex-only harness gets no Claude runner or hooks, a Slack-only one no Discord gateway,
+one without `--desktop on` no desktop companion server. A re-run without a flag keeps
+what the profile already says, so an upgrade does not quietly widen or narrow a harness.
+world/profile.py reads the same file at runtime.
 
 Ownership is the whole point of the split below:
 
@@ -22,7 +24,7 @@ Ownership is the whole point of the split below:
                templates/ files (gitignore, AGENTS.md, codex pyproject, skill and verify
                wrappers, Slack manifest, the two guard templates, the opt-in ops templates)
                docs/philosophy.md docs/codex-compatibility.md docs/world-map.md
-               docs/integrations.md docs/operations.md docs/verify.md
+               docs/integrations.md docs/operations.md docs/verify.md docs/desktop.md
                Overwritten on every run — that is what makes a re-run an upgrade.
                Never fork these per-harness (see docs/philosophy.md).
                Newly owned ops/verify files with differing content are copied to .bak
@@ -115,6 +117,7 @@ KIT_FILES = [
     "docs/integrations.md",
     "docs/operations.md",
     "docs/verify.md",
+    "docs/desktop.md",
 ]
 # These individual paths became kit-owned after harnesses could already have used
 # them. Preserve differing content on upgrade; never overwrite an earlier backup.
@@ -136,12 +139,16 @@ OPTIONAL = {
                             "docs/codex-compatibility.md"],
     ("channel", "discord"): ["world/discord", "world/channels/discord.py",
                              "bin/discord-setup.py", "docs/discord.md"],
+    # Only the server. world/desktop/hub.py stays: the Slack path publishes to it, and
+    # with no desktop configured that does nothing.
+    ("desktop", "on"): ["world/desktop/server.py", "docs/desktop.md"],
 }
 PROFILE_FILE = "project-profile.json"
 PROFILE_CHOICES = {
     "os": ("windows", "macos", "linux"),
     "provider": ("claude", "codex", "both"),
     "channel": ("slack", "discord", "both", "none"),
+    "desktop": ("on", "off"),
 }
 
 # Guard scripts the kit registers. A hook command naming one of these is kit-owned and a
@@ -207,7 +214,8 @@ def resolve_profile(target: Path, args: argparse.Namespace) -> dict:
         recorded = {}
     except (OSError, ValueError) as e:
         fail(f"{target / PROFILE_FILE} is unreadable ({e}); fix or delete it and re-run")
-    defaults = {"os": current_os(), "provider": "claude", "channel": "slack"}
+    defaults = {"os": current_os(), "provider": "claude", "channel": "slack",
+                "desktop": "off"}
     profile = {"schema_version": 1}
     for key, choices in PROFILE_CHOICES.items():
         flag = getattr(args, key)
@@ -485,6 +493,11 @@ def main() -> None:
         choices=PROFILE_CHOICES["channel"],
         help="conversation channel; none = poll/schedule only "
              "(default: the recorded profile, else slack)",
+    )
+    ap.add_argument(
+        "--desktop",
+        choices=PROFILE_CHOICES["desktop"],
+        help="the desktop companion's loopback server (default: the recorded profile, else off)",
     )
     args = ap.parse_args()
 

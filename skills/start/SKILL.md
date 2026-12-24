@@ -270,6 +270,10 @@ separate question.
 - **Channel**, where people talk to the bots: `slack` (the default), `discord`
   (experimental), or `none` for a harness that only polls and schedules. Not the Slack
   channel name; that is picked up during the Slack connection.
+- **Desktop** (`--desktop on|off`, default `off`): the loopback server a desktop
+  character window reads from (`docs/desktop.md`). Do not ask about it here; turn it on
+  only when the user asks for a desktop companion, with a re-run of the installer. The
+  harness refuses to start with both `desktop=` and an `allow_bash=True` agent.
 
 The installer copies only what the profile selects and records it in
 `project-profile.json`. The harness then carries one runtime and one channel, with nothing

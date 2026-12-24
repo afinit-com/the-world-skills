@@ -9,6 +9,7 @@ the whole public surface (world.harness imports only it), composed from its sibl
   post.py       PostingMixin — post/_react/_set_thread_status, all best-effort
   approvals.py  ApprovalMixin — approve/deny buttons and their click gate
   mentions.py   MentionMixin — the one-shot mention responder + announce_task
+  desktop_input.py  DesktopInputMixin — messages typed in the desktop window
 
 This package may import world.process (a mention turn spawns an agent). The reverse
 never happens: findings reach Slack through world.bridge, which the orchestrator
@@ -73,6 +74,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 
 from .approvals import ApprovalMixin
 from .as_human import normalize_message
+from .desktop_input import DesktopInputMixin, is_desktop_mirror
 from .mentions import MentionMixin
 from .post import PostingMixin, remember_channel, thread_approval_phrases
 from .rules import (  # noqa: F401 — APPROVAL_MARKER re-exported
@@ -80,6 +82,7 @@ from .rules import (  # noqa: F401 — APPROVAL_MARKER re-exported
     LAST_HOP_NOTE,
     LAST_HOP_NOTE_UNATTENDED,
 )
+from ..desktop import hub_of
 
 if TYPE_CHECKING:
     from ..harness import Harness
@@ -89,7 +92,23 @@ MENTION_RE = re.compile(r"<@(U[A-Z0-9]+)>")
 MAX_BOT_HOPS = 4  # caps bot-to-bot handoffs per thread until a human speaks again
 
 
-class SlackListener(PostingMixin, ApprovalMixin, MentionMixin):
+def publish_human(listener, thread_ts: str, text: str, event: dict, msg_ts: str,
+                  author: str, target: str) -> None:
+    """What a person said to the bots, for the desktop companion. Home channel only, like
+    the personas' own lines. `text` stays as Slack delivers it (mentions as <@U…>, and
+    & < > escaped); the window renders it."""
+    hub = hub_of(listener.harness)
+    if hub is None:
+        return
+    slack = listener.harness.slack
+    if event.get("channel", slack.channel) != slack.channel:
+        return
+    hub.publish("human", dedup=msg_ts, user=author, me=slack.is_approver(author),
+                to=target, text=text, ts=msg_ts, thread_ts=thread_ts,
+                **({"via": event["via"]} if event.get("via") else {}))
+
+
+class SlackListener(PostingMixin, ApprovalMixin, MentionMixin, DesktopInputMixin):
     def __init__(self, harness: "Harness", state: dict, save_state_cb) -> None:
         self.harness = harness
         self.state = state
@@ -114,6 +133,8 @@ class SlackListener(PostingMixin, ApprovalMixin, MentionMixin):
         self._seen_msg_ts: dict[str, float] = {}
         # msg ts -> guest channel, for a mention that arrived there (channel_of).
         self._guest_ts: dict[str, str] = {}
+        self._desktop_turns: set[asyncio.Task] = set()
+        self.team_id = ""  # from auth_test; the desktop window links into the workspace with it
 
     @property
     def enabled(self) -> bool:
@@ -134,6 +155,7 @@ class SlackListener(PostingMixin, ApprovalMixin, MentionMixin):
 
         mark_decisions_live(self.harness)
         self.bot_user_id = auth["user_id"]
+        self.team_id = auth.get("team_id", "")
         main_key = self.harness.main_persona.key
         if main_key in self.identities:
             self.identities[main_key]["user_id"] = self.bot_user_id
@@ -324,6 +346,7 @@ class SlackListener(PostingMixin, ApprovalMixin, MentionMixin):
             target = (mentioned[0] if mentioned else
                       threads.get(thread_ts, {}).get("persona") or self.harness.main_persona.key)
             self._mark_handled(msg_ts)
+            publish_human(self, thread_ts, text, event, msg_ts, author, target)
             # A harness with no human-facing interface hands every human
             # conversation to the single face (the co_approver bot) rather than
             # answering as one of its own personas. Approvals never reach here —
@@ -489,6 +512,8 @@ class SlackListener(PostingMixin, ApprovalMixin, MentionMixin):
         kind = self._channel_kind(channel)
         if kind is None or etype not in ("app_mention", "message") or event.get("subtype"):
             return
+        if is_desktop_mirror(event):
+            return  # desktop_say already answered it (desktop_input.py)
         is_guest_channel, is_relay_channel = kind == "guest", kind == "relay"
         normalized = normalize_message(self, event)
         if normalized is None:

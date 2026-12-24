@@ -742,7 +742,8 @@ class Agent:
                                     # True would make it the one built-in an agent gets
                                     # by forgetting a keyword — exactly backwards. Flip
                                     # it per-agent, with a comment saying why the scoped
-                                    # tools don't cover the job.
+                                    # tools don't cover the job. Refused in a harness with
+                                    # desktop= (world/desktop/hub.py: bash_conflict).
     heartbeat_fields: list[str] = field(default_factory=list)  # state keys shown in HEARTBEAT.md
     write_scope: tuple[str, ...] = ()  # repo-relative dirs this agent may write to.
                                     # PRIMARY enforcement is the agent's own scoped write
@@ -1098,6 +1099,30 @@ class DiscordConfig:
         ONE may approve — unlike Slack's unconfigured dry-run, which does not gate."""
         approver = self.approver
         return bool(user_id) and bool(approver) and str(user_id) == approver
+
+
+@dataclass
+class DesktopConfig:
+    """The desktop companion's loopback server (world/desktop/server.py).
+
+    Passing this to `Harness(desktop=...)` turns it on; None (the default) leaves the
+    harness exactly as it was. The server binds 127.0.0.1 only and writes its URL and
+    token to `.the-world/desktop.json`, which the desktop app reads. A harness with an
+    `allow_bash=True` agent refuses to start with it: that agent could read the token."""
+
+    port: int = 0  # 0 → the OS picks a free port; the chosen one goes in desktop.json
+    # The desktop app's webview origins, for CORS. Tauri 2 serves its frontend from
+    # tauri://localhost on macOS and http://tauri.localhost on Windows; 1420 is
+    # `tauri dev`'s Vite server.
+    allowed_origins: tuple[str, ...] = (
+        "tauri://localhost", "http://tauri.localhost", "http://localhost:1420",
+    )
+    # Pins the token instead of a fresh one per start. Unset is the safer default.
+    token_env: str = "WORLD_DESKTOP_TOKEN"
+    # The name the Slack copy of a message typed in the window is posted under. A bot
+    # token cannot post as the person, so the copy says where it came from instead
+    # (chat:write.customize, already in the kit's Slack manifest).
+    mirror_name: str = "🖥️ 데스크톱"
 
 
 @dataclass
