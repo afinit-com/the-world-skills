@@ -48,6 +48,36 @@ class PluginPackageTests(unittest.TestCase):
             self.assertIn("`~/code/my-app` → `~/code/my-app-world`", (ROOT / readme).read_text(), readme)
         self.assertIn("nothing about the Slack plan", skill)  # LAB-323: one app, no app limit
 
+    def test_start_skill_asks_for_a_favorite_character_before_any_cast(self) -> None:
+        # The setup asks who the user's favorite character is and builds the world from the
+        # answer. Asking for a world instead is the old flow and must not come back.
+        skill = " ".join((ROOT / "skills/start/SKILL.md").read_text().split())
+        project = skill.index("> 맡길 프로젝트의 경로나, 맡기고 싶은 일을 알려주세요!")
+        favorite = skill.index("> 최애캐가 누구예요? 게임, 애니, 소설, 영화 속 캐릭터면 다 좋아요. "
+                               "그 캐릭터를 중심으로 세계를 펼쳐드릴게요!")
+        self.assertLess(project, favorite)
+        self.assertLess(favorite, skill.index("Then unfold the world"))
+        self.assertIn("before you name a character, split the job into roles, or write `WORLD.md`", skill)
+        self.assertIn("the choices `직접 입력할게요` and `아직 없어요, 추천해 주세요`", skill)
+        self.assertIn("Skip the question when the request already named a character", skill)
+        self.assertIn("If it named a world instead, use that world", skill)
+        self.assertNotIn("ask which world the cast lives in", skill)
+        self.assertIn("favorite character", " ".join((ROOT / "README.md").read_text().split()))
+        self.assertIn("최애캐", (ROOT / "README.ko.md").read_text())
+
+    def test_start_skill_keeps_the_limits_on_whose_character_it_uses(self) -> None:
+        skill = " ".join((ROOT / "skills/start/SKILL.md").read_text().split())
+        self.assertIn("**A real person.** Don't make a persona of them.", skill)
+        self.assertIn("Never propose a published work, its characters, or a pun on one", skill)
+        self.assertIn("a portrait still gets its own design", skill)
+
+    def test_start_skill_questions_have_a_plain_fallback_and_reports_stay_plain(self) -> None:
+        skill = " ".join((ROOT / "skills/start/SKILL.md").read_text().split())
+        self.assertIn("Where the host has no such tool, write the same choices as a numbered list", skill)
+        self.assertIn("A question whose answer is a path or a free description stays plain text", skill)
+        self.assertIn("install failures, verification results, and what is still unverified are "
+                      "reported plainly", skill)
+
     def test_start_skill_confirms_each_voice_and_keeps_facts_exact(self) -> None:
         text = " ".join((ROOT / "skills/start/SKILL.md").read_text().split())
         self.assertIn("Write it to `Persona(voice=...)` only after the user edits or approves it", text)
