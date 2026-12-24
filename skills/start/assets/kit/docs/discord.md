@@ -11,7 +11,7 @@
 |---|---|
 | **Mentions** | A human @-mentions the bot in the configured channel → a thread is opened off that message and the **main persona's** turn runs (the thread shows "is typing…" while it does); the reply is posted in the thread, split at Discord's 2000-character limit. A later human message in that thread continues the conversation without another mention. |
 | **Task results** | `announce_task` posts a finished/blocked task into the channel and opens a thread off it. Replying in that thread is a conversation with the main persona. A task started from a conversation answers in that conversation's thread. |
-| **Approvals** | `Persona.mention_tools` are wrapped by `make_approval_gated`, exactly as on Slack. When the turn ends with `APPROVAL_REQUEST: …`, the bot posts **Approve / Deny** buttons in the thread and pings the approver. A click from `APPROVER_DISCORD_ID` grants **one** successful call of a gated tool **in that thread**, then the turn resumes so the tool actually runs. Anyone else's click gets a reply only they can see, and nothing changes. |
+| **Approvals** | `Persona.mention_tools` are wrapped by `make_approval_gated`, exactly as on Slack. When the turn ends with `APPROVAL_REQUEST: [tool] …`, the bot posts **Approve / Deny** buttons in the thread and pings the approver. A click from `APPROVER_DISCORD_ID` grants **one** successful call of the tool the request named, **in that thread**, then the turn resumes so the tool actually runs. Anyone else's click gets a reply only they can see, and nothing changes. |
 
 ## What is closed, and how
 
@@ -22,8 +22,9 @@
    grant. (Slack accepts text decisions from a signed relay bot; Discord does not.)
 3. **No approver configured means no one can approve.** The gateway refuses every click
    and says so in its startup log. Slack does the same.
-4. **One click, one call, one thread.** The grant is the same `state["approved_threads"]`
-   entry Slack uses, keyed by the Discord thread id, spent on the tool's first success,
+4. **One click, one request, one call.** The grant opens the tool its request named and
+   no other, so two open requests in a thread are decided separately. It is the same
+   `state["approved_threads"]` entry Slack uses, keyed by the Discord thread id, spent on the tool's first success,
    and pinned to the thread's worktree contents as they were when the card was posted (a
    later change invalidates it, whether it came before or after the click).
    Those functions are shared with Slack, not copied, so the two cannot drift.

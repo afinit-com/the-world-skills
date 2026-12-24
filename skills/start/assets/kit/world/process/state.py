@@ -41,10 +41,12 @@ def default_state(harness: "Harness") -> dict:
         # worktree path -> {branch, thread_ts, created, confirm_requested_at}
         "worktrees": {},
         # Live APPROVAL_REQUEST buttons not yet clicked: [{msg_ts, thread_ts,
-        # requester, summary, ts}]. Injected into every thread turn so independent
+        # requester, tool, summary, scope_hash, scope_files, ts}]. `tool` is the one gated
+        # tool an approval will open. Injected into every thread turn so independent
         # sessions stop re-requesting the same action. Removed on approve/deny.
         "pending_approvals": [],
-        # GRANTED approvals, thread_ts -> {by, at, summary}. pending_approvals is
+        # GRANTED approvals, thread_ts -> [{by, at, summary, tool, scope_hash, ...}], one
+        # per approved request (read it with thread_grants). pending_approvals is
         # what was ASKED and not yet decided; this is what was APPROVED and not yet
         # ACTED ON. Each grant authorizes exactly one successful side-effect call:
         # toolkit.make_approval_gated consumes the entry on success, so a second
@@ -162,16 +164,29 @@ def prune_dead_threads(state: dict, now: float, ttl_s: float) -> int:
     return len(dead)
 
 
+def thread_grants(state: dict, thread_ts: str) -> list[dict]:
+    """The thread's unspent grants, oldest first. An earlier version stored a single
+    grant as a plain dict."""
+    held = state.get("approved_threads", {}).get(thread_ts) or []
+    return [held] if isinstance(held, dict) else list(held)
+
+
 def prune_stale_grants(state: dict, now: float, ttl_s: float) -> int:
     """Drop approval grants older than `ttl_s` that were never consumed. A grant is
     single-use and spent on the first successful gated call; one still sitting here past
     the TTL was approved for work that never ran, and leaving it banked lets a much later
     turn in that thread spend a long-forgotten yes. Returns how many were dropped."""
     grants = state.get("approved_threads", {})
-    dead = [ts for ts, g in grants.items() if now - g.get("at", 0) > ttl_s]
-    for ts in dead:
-        grants.pop(ts, None)
-    return len(dead)
+    dropped = 0
+    for ts in list(grants):
+        held = thread_grants(state, ts)
+        kept = [g for g in held if now - g.get("at", 0) <= ttl_s]
+        dropped += len(held) - len(kept)
+        if not kept:
+            grants.pop(ts)
+        elif len(kept) < len(held):
+            grants[ts] = kept
+    return dropped
 
 
 def record_usage(

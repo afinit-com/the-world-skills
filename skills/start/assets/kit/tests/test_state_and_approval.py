@@ -82,6 +82,11 @@ class StateAndBackoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prune_stale_grants(state, now=100, ttl_s=10), 1)
         self.assertEqual(set(state["approved_threads"]), {"new"})
 
+    def test_stale_grants_are_pruned_one_by_one(self):
+        state = {"approved_threads": {"t": [{"at": 1}, {"at": 99}], "gone": [{"at": 1}, {"at": 2}]}}
+        self.assertEqual(prune_stale_grants(state, now=100, ttl_s=10), 3)
+        self.assertEqual({"t": [{"at": 99}]}, state["approved_threads"])
+
 
 class LedgerTests(unittest.TestCase):
     def test_ledger_refuses_fabrication_then_records_live_decision(self):
@@ -99,7 +104,8 @@ class FakeApprovalGateway(ApprovalMixin):
         self.state = {
             "threads": {"t": {"persona": "main"}},
             "pending_approvals": [
-                {"thread_ts": "t", "requester": "main", "summary": "publish", "msg_ts": "m", "ts": 1}
+                {"thread_ts": "t", "requester": "main", "summary": "publish", "msg_ts": "m", "ts": 1,
+                 "tool": "publish", "scope_hash": ""}
             ],
             "approved_threads": {},
             "relay_nonces": [],
@@ -134,10 +140,10 @@ class SlackApprovalContractTests(unittest.IsolatedAsyncioTestCase):
             gateway = FakeApprovalGateway(Path(raw))
             handled = await gateway.on_approver_message("t", "approve", {"user": "U1"})
             self.assertTrue(handled)
-            self.assertTrue(gateway.thread_approved("t"))
+            self.assertTrue(gateway.thread_approved("t", "publish"))
             self.assertEqual(gateway.resumed, ["main"])
-            gateway.consume_thread_approval("t")
-            self.assertFalse(gateway.thread_approved("t"))
+            gateway.consume_thread_approval("t", "publish")
+            self.assertFalse(gateway.thread_approved("t", "publish"))
 
 
 class FakeHopGateway(ApprovalMixin):
@@ -255,7 +261,7 @@ class BotHopReleaseTests(unittest.IsolatedAsyncioTestCase):
             await gateway._on_interactive(_hop_click("world_hop_allow"))
 
             # "let the other bot pick this up" is not permission to write.
-            self.assertFalse(gateway.thread_approved("t"))
+            self.assertEqual({}, gateway.state["approved_threads"])
 
 
 class NoApproverGateTests(unittest.IsolatedAsyncioTestCase):

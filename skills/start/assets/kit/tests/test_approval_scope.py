@@ -109,9 +109,10 @@ class GateTests(unittest.TestCase):
         (root / "m.sql").write_text("ALTER TABLE t ADD COLUMN c STRING;")
         listener = _Listener(root)
         scope_hash, _ = approval_scope.fingerprint(root)
-        listener.state["approved_threads"]["T"] = {"by": "U1", "scope_hash": scope_hash}
-        self.assertTrue(listener.thread_approved("T"))
-        self.assertTrue(listener.thread_approved("T"))  # checking twice must not consume
+        listener.state["approved_threads"]["T"] = [
+            {"by": "U1", "tool": "apply", "scope_hash": scope_hash}]
+        self.assertTrue(listener.thread_approved("T", "apply"))
+        self.assertTrue(listener.thread_approved("T", "apply"))  # checking twice must not consume
 
     def test_editing_the_approved_file_drops_the_grant(self) -> None:
         root = _repo()
@@ -119,10 +120,11 @@ class GateTests(unittest.TestCase):
         target.write_text("ALTER TABLE t ADD COLUMN c STRING;")
         listener = _Listener(root)
         scope_hash, _ = approval_scope.fingerprint(root)
-        listener.state["approved_threads"]["T"] = {"by": "U1", "scope_hash": scope_hash}
+        listener.state["approved_threads"]["T"] = [
+            {"by": "U1", "tool": "apply", "scope_hash": scope_hash}]
 
         target.write_text("DROP TABLE t;")
-        self.assertFalse(listener.thread_approved("T"))
+        self.assertFalse(listener.thread_approved("T", "apply"))
         # Dropped, not just reported: a later call must not find it again.
         self.assertNotIn("T", listener.state["approved_threads"])
         self.assertIn("changed after the approval", listener.last_refusal("T"))
@@ -133,30 +135,14 @@ class GateTests(unittest.TestCase):
         (root / "m.sql").write_text("x")
         listener = _Listener(root)
         scope_hash, _ = approval_scope.fingerprint(root)
-        listener.state["approved_threads"]["T"] = {"by": "U1", "scope_hash": scope_hash}
+        listener.state["approved_threads"]["T"] = [
+            {"by": "U1", "tool": "apply", "scope_hash": scope_hash}]
         (root / "sneaky.sql").write_text("DROP TABLE t;")
-        self.assertFalse(listener.thread_approved("T"))
-
-    def test_an_unpinned_grant_behaves_as_before(self) -> None:
-        """With no worktree to pin against, an old grant and a new one both stand."""
-        for grant in ({"by": "U1"}, {"by": "U1", "scope_hash": ""}):
-            listener = _Listener(_repo())
-            listener.state["worktrees"] = {}
-            listener.state["approved_threads"]["T"] = grant
-            self.assertTrue(listener.thread_approved("T"))
-
-    def test_an_old_grant_without_a_hash_is_dropped_when_files_are_changed(self) -> None:
-        root = _repo()
-        (root / "m.sql").write_text("ALTER TABLE t ADD COLUMN c STRING;")
-        listener = _Listener(root)
-        listener.state["approved_threads"]["T"] = {"by": "U1"}
-        self.assertFalse(listener.thread_approved("T"))
-        self.assertNotIn("T", listener.state["approved_threads"])
-        self.assertIn("without a record of the files", listener.last_refusal("T"))
+        self.assertFalse(listener.thread_approved("T", "apply"))
 
     def test_no_grant_is_still_just_no(self) -> None:
         listener = _Listener(_repo())
-        self.assertFalse(listener.thread_approved("T"))
+        self.assertFalse(listener.thread_approved("T", "apply"))
         self.assertEqual("", listener.last_refusal("T"))
 
 
@@ -173,7 +159,7 @@ class MessageApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.gateway.state["worktrees"] = {str(self.root): {"thread_ts": "t"}}
         scope_hash, scope_files = approval_scope.fingerprint(self.root)
         self.gateway.state["pending_approvals"][0] |= {
-            "scope_hash": scope_hash, "scope_files": scope_files}
+            "tool": "apply", "scope_hash": scope_hash, "scope_files": scope_files}
         self.ran = 0
 
         @tool("apply", "applies the migration", {})
@@ -182,8 +168,8 @@ class MessageApprovalTests(unittest.IsolatedAsyncioTestCase):
             return result(0, "applied")
 
         self.gated = make_approval_gated(
-            apply, is_approved=lambda: self.gateway.thread_approved("t"),
-            consume=lambda: self.gateway.consume_thread_approval("t"),
+            apply, is_approved=lambda: self.gateway.thread_approved("t", "apply"),
+            consume=lambda: self.gateway.consume_thread_approval("t", "apply"),
             refusal=lambda: self.gateway.last_refusal("t"),
         )
 

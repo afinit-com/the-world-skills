@@ -18,6 +18,7 @@ from world.process.ledger import mark_decisions_live
 from world.slack.approval_text import relay_decision
 from world.slack.approvals import ApprovalMixin
 from world.slack.mentions import MentionMixin
+from world.slack.rules import name_requested_tool
 from world.toolkit import result, tool
 from world.types import Persona
 
@@ -56,8 +57,8 @@ class Paths:
 
             return run
 
-        self.persona = Persona(key=self.key, display="Keeper",
-                               mention_tools=[gated("apply")])
+        self.persona.mention_tools = [gated("apply")]
+        self.gated = gated
         self.root = _repo()
         self.target = self.root / "m.sql"
         self.target.write_text("ALTER TABLE t ADD COLUMN c STRING;")
@@ -74,6 +75,11 @@ class Paths:
 
     def grants(self):
         return self.gw.state.get("approved_threads", {}).get(self.thread)
+
+    async def hold(self, *names: str) -> None:
+        """The requester's turn runs with these gated tools."""
+        self.persona.mention_tools = [self.gated(n) for n in names]
+        await self.gw._gated_write_tools(self.persona, self.thread)
 
     # --- the contract -----------------------------------------------------------
 
@@ -153,6 +159,95 @@ class Paths:
         self.assertIn("could not read this thread's changed files", await self.call())
         self.assertEqual([], self.ran)
 
+    async def test_approving_one_request_does_not_open_the_other_ones_tool(self) -> None:
+        await self.hold("apply", "announce")
+        await self.ask("[apply] add the column")
+        await self.ask("[announce] post the release notes")
+        await self.approve(card=0)
+        said = await self.call("announce")
+        self.assertIn("the approval on record is for `apply`, not for `announce`", said)
+        self.assertIn("APPROVAL_REQUEST: [announce] <the action>", said)
+        self.assertEqual([], self.ran)
+        # The refused call cost the approved request nothing, and its own tool runs once.
+        self.assertEqual("", await self.call("apply"))
+        self.assertIn("BLOCKED", await self.call("apply"))
+        self.assertIn("BLOCKED", await self.call("announce"))
+        self.assertEqual(["apply"], self.ran)
+
+    async def test_two_approved_requests_each_open_their_own_tool(self) -> None:
+        await self.hold("apply", "announce")
+        await self.ask("[apply] add the column")
+        await self.ask("[announce] post the release notes")
+        await self.approve(card=0)
+        await self.approve(card=1)
+        self.assertEqual("", await self.call("announce"))
+        self.assertEqual("", await self.call("apply"))
+        self.assertIsNone(self.grants())
+
+    async def test_a_request_that_names_no_tool_opens_none_when_there_are_several(self) -> None:
+        await self.hold("apply", "announce")
+        await self.ask("post the release notes")
+        await self.approve()
+        said = await self.call("announce")
+        self.assertIn("did not name a tool", said)
+        self.assertEqual([], self.ran)
+        await self.ask("[announce] post the release notes")
+        await self.approve()
+        self.assertEqual("", await self.call("announce"))
+
+    async def test_a_request_that_names_no_tool_means_the_only_one(self) -> None:
+        await self.hold("announce")
+        await self.ask("post the release notes")
+        self.assertIn("[announce] post the release notes", self.card_text())
+        await self.approve()
+        self.assertEqual("", await self.call("announce"))
+
+    async def test_a_request_stored_by_an_earlier_version_is_asked_again(self) -> None:
+        await self.ask()
+        for key in ("tool", "scope_files"):
+            del self.gw.state["pending_approvals"][0][key]
+        await self.approve()
+        self.assertIn("stored by an earlier version", await self.call())
+        self.assertEqual([], self.ran)
+        self.assertIsNone(self.grants())
+        await self.ask()
+        await self.approve()
+        self.assertEqual("", await self.call())
+
+    async def test_a_grant_stored_by_an_earlier_version_is_asked_again(self) -> None:
+        for scope in ({}, {"scope_hash": ""}):
+            with self.subTest(scope):
+                self.gw.state["approved_threads"] = {
+                    self.thread: {"by": "U1", "at": 1, "summary": "apply", **scope}}
+                self.assertIn("stored by an earlier version", await self.call())
+                self.assertEqual([], self.ran)
+                self.assertIsNone(self.grants())
+
+    async def test_a_new_approval_works_beside_a_grant_of_an_earlier_version(self) -> None:
+        self.gw.state["approved_threads"] = {self.thread: {"by": "U1", "at": 1}}
+        await self.ask()
+        await self.approve()
+        self.assertEqual("", await self.call())
+        self.assertIsNone(self.grants())
+
+
+class RequestedToolTests(unittest.TestCase):
+    def test_the_tool_is_read_from_the_brackets(self) -> None:
+        for summary, gated, expected in (
+            ("[publish] post it", ["publish", "apply"], ("publish", "[publish] post it")),
+            ("[`publish`] post it", ["publish"], ("publish", "[publish] post it")),
+            ("[mcp__kit__publish] post it", ["publish"], ("publish", "[publish] post it")),
+            ("[edit-page] fix it", ["edit-page", "apply"], ("edit-page", "[edit-page] fix it")),
+            # A teammate's tool stays what it says; it must not become the asker's own.
+            ("[deploy] ship it", ["publish"], ("deploy", "[deploy] ship it")),
+            # A ticket key is not a tool.
+            ("[ABC-12] close it", ["publish"], ("publish", "[publish] [ABC-12] close it")),
+            ("[ABC-12] close it", ["publish", "apply"], ("", "[ABC-12] close it")),
+            ("close it", [], ("", "close it")),
+        ):
+            with self.subTest(summary, gated=gated):
+                self.assertEqual(expected, name_requested_tool(summary, gated))
+
 
 class SlackPaths(Paths, unittest.IsolatedAsyncioTestCase):
     key, thread = "keeper", "t"
@@ -164,6 +259,8 @@ class SlackPaths(Paths, unittest.IsolatedAsyncioTestCase):
         env.start()
         self.addCleanup(env.stop)
         self.gw = SlackListener(Path(raw.name))
+        self.persona = Persona(key=self.key, display="Keeper")
+        self.gw.harness.personas = {self.key: self.persona}
         mark_decisions_live(self.gw.harness)
         self.arrange()
 
@@ -196,8 +293,9 @@ class DiscordButtonTests(Paths, GatewayCase):
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
-        await self.gw.on_message(msg("m0", content="hello"))
+        self.persona = self.harness.main_persona
         self.arrange()
+        await self.gw.on_message(msg("m0", content="hello"))
 
     def cards(self) -> list[dict]:
         return [s for s in self.transport.sent if s["buttons"]]

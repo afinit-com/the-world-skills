@@ -169,9 +169,9 @@ def make_approval_gated(sdk_tool: Any, *, is_approved, consume, approver_label: 
     (see this module's header): a model under load skips them, and no one finds out
     until the ticket is already edited. Now the refusal is in the call path.
 
-    `is_approved` / `consume` are callables bound to ONE thread by the caller — the
-    tool takes no thread argument, so an agent cannot point it at a thread that was
-    approved for something else.
+    `is_approved` / `consume` are callables bound to ONE thread and THIS tool's name by
+    the caller — the tool takes no thread argument, so an agent cannot point it at a
+    thread, or at a request, that was approved for something else.
 
     `refusal` is an optional callable returning a sentence explaining THIS refusal.
     "never approved" and "approved, but the files changed underneath it" both come back
@@ -192,7 +192,7 @@ def make_approval_gated(sdk_tool: Any, *, is_approved, consume, approver_label: 
                 1,
                 f"BLOCKED: this action needs {approver_label}'s approval in this thread "
                 f"first, and {why}. End your message with an "
-                f"`APPROVAL_REQUEST: <the action>` line and stop — the harness will "
+                f"`APPROVAL_REQUEST: [{sdk_tool.name}] <the action>` line and stop — the harness will "
                 f"render the approve/deny buttons. Do not retry this tool until the "
                 f"decision comes back.",
             )
