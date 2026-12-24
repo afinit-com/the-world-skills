@@ -209,6 +209,7 @@ class DiscordGateway:
     thread_worktree = _Grants.thread_worktree
     _read_scope = _Grants._read_scope
     _open_grant = _Grants._open_grant
+    _grant_problem = _Grants._grant_problem
     thread_approved = _Grants.thread_approved
     last_refusal = _Grants.last_refusal
     consume_thread_approval = _Grants.consume_thread_approval
@@ -704,6 +705,7 @@ class DiscordGateway:
             "msg_ts": mid, "thread_ts": thread_id, "requester": requester or
             self.harness.main_persona.key, "summary": summary[:300],
             "request_summary": summary, "ts": time.time(),
+            "scope_hash": _hash, "scope_files": files[:50],
             "channel": "discord", "lang": language,
         })
         self.state["pending_approvals"] = self.state["pending_approvals"][-MAX_PENDING_APPROVALS:]

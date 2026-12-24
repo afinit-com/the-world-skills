@@ -56,6 +56,12 @@ def _valid_approvers(slack, phrases) -> str:
     return valid + (phrases.more_approvers.format(n=others) if others else "")
 
 
+def _file_names(files: list[str]) -> str:
+    """A refusal's file list: the first few names, or "none"."""
+    more = f" and {len(files) - 8} more" if len(files) > 8 else ""
+    return ", ".join(f"`{f}`" for f in files[:8]) + more or "none"
+
+
 class ApprovalMixin:
     # --- attributes supplied by SlackListener (declared for readers, not set here)
     harness: "Harness"
@@ -182,6 +188,7 @@ class ApprovalMixin:
             "summary": summary[:300],
             "request_summary": summary,
             "scope_hash": _hash,
+            "scope_files": scope_files[:50],
             "reply_channel": reply_channel or here,
             "reply_thread_ts": reply_thread_ts or thread_ts,
             "lang": language,
@@ -342,90 +349,103 @@ class ApprovalMixin:
         """Write the grant for one approved ask. Every approval goes through here, by
         button, typed or relayed, on Slack and on Discord, so none can be left unpinned.
 
-        The files are pinned as they are when the DECISION arrives. Anything computed
-        earlier would miss edits made while the approver was reading. `scope_hash` is
-        always written. "" means there was nothing to pin: the thread has no worktree, or
-        nothing in it had changed yet. None means the files could not be read
-        (thread_approved says what each allows)."""
-        scope_hash, scope_files = self._read_scope(thread_ts)
-        self.state.setdefault("approved_threads", {})[thread_ts] = {
+        The pin is the one taken when the card was posted, because the approver decided
+        on what the card showed. The gate compares it with the files as they are when the
+        tool runs, so an edit made while the approver was reading and one made after the
+        decision are caught by the same check.
+
+        A card that showed no files has nothing to compare later: work may be approved
+        first and written afterwards. So the files are read once more here, and any that
+        appeared before the decision make the grant unusable. `problem` is that reason; the
+        gate gives it to the agent and drops the grant."""
+        problem = ""
+        if ask.get("scope_hash", "") is None:
+            problem = (
+                "the harness could not read this thread's changed files when the approval card "
+                "was posted, so nothing shows which files that approval covers"
+            )
+        elif ask.get("scope_hash") == "":
+            current, files = self._read_scope(thread_ts)
+            if current is None:
+                problem = (
+                    "the harness could not read this thread's changed files when it was "
+                    "approved, so it cannot tell whether they match the approval card"
+                )
+            elif current:
+                problem = (
+                    "the approval card showed no changed files, and these were changed before "
+                    f"it was approved: {_file_names(files)}"
+                )
+        grant = {
             "by": by,
             "at": time.time(),
             "summary": ask.get("summary", "")[:300],
             "ask_msg_ts": ask.get("msg_ts", ""),
-            "scope_hash": scope_hash,
-            "scope_files": scope_files[:50],
+            "problem": problem,
         }
+        if "scope_hash" in ask:
+            grant |= {"scope_hash": ask["scope_hash"], "scope_files": ask.get("scope_files", [])}
+        self.state.setdefault("approved_threads", {})[thread_ts] = grant
+
+    def _grant_problem(self, thread_ts: str, grant: dict) -> str:
+        """Why `grant` does not cover what is about to run, or "" when it does.
+
+        Two kinds of grant carry no fingerprint, and they are treated differently:
+          `scope_hash` is ""  — the card showed no changed files. It stands: most gated
+              tools (a ticket edit, a post) touch no file, and work that is approved first
+              and written afterwards has no files to compare yet.
+          no `scope_hash` key — the ask or the grant was stored by a version that did not
+              record it. It stands only while the worktree has no changed files. With
+              changed files nobody can say whether they are the approved ones.
+        """
+        if grant.get("problem"):
+            return grant["problem"]
+        approved_hash = grant.get("scope_hash")
+        if approved_hash == "":
+            return ""
+        current, files = self._read_scope(thread_ts)
+        if current is None:
+            return (
+                "the harness could not read this thread's changed files just now, so it cannot "
+                "tell whether they are still the approved ones, and that approval was dropped"
+            )
+        if current == (approved_hash or ""):
+            return ""
+        if approved_hash is None:
+            return (
+                "that approval was stored without a record of the files it covers, so it "
+                "cannot be matched to the files changed now"
+            )
+        return (
+            "the files changed after the approval card was posted, so that approval no longer "
+            f"covers them (on the card: {_file_names(grant.get('scope_files', []))}; "
+            f"changed now: {_file_names(files)})"
+        )
 
     def thread_approved(self, thread_ts: str) -> bool:
         """Has the approver granted an approval that still covers what is about to run?
 
-        Two questions now, not one. A grant exists, AND the worktree it was granted
-        against still hashes the same. The second question is the whole point: the
-        approver said yes to a specific set of changed files, and if those changed
-        afterwards then what is about to run is not what was approved.
+        Two questions, not one. A grant exists, AND the worktree still hashes the way it
+        did on the approval card. The second question is the whole point: the approver said
+        yes to a specific set of changed files, and if those changed afterwards then what is
+        about to run is not what was approved.
 
-        A stale grant is DROPPED, not merely reported. Leaving it in place would let the
-        next call — after the files settle back or after another edit — find a grant the
-        approver never gave for that content. Re-asking costs one click; a silently
-        widened approval costs whatever the tool does.
-
-        A worktree that cannot be read, now or when the grant was pinned, is a refusal too.
-        The grant is dropped like a stale one: kept, it would stay banked beside the new
-        approval the agent is told to ask for.
-
-        Three kinds of grant carry no fingerprint, and they are treated differently:
-          `scope_hash` is ""  — there was nothing to pin when it was approved. It stands:
-              most gated tools (a ticket edit, a post) touch no file, and work that is
-              approved first and written afterwards has no files to compare yet.
-          `scope_hash` is None — the files could not be read when it was pinned. Dropped.
-          no `scope_hash` key — stored by a version that did not pin typed and relayed
-              approvals. It stands only while the worktree has no changed files. With
-              changed files nobody can say whether they are the approved ones, so the
-              grant is dropped and the approver is asked once more.
+        A grant that fails the check is DROPPED, not merely reported. Leaving it in place
+        would let the next call — after the files settle back, or beside the new approval
+        the agent is told to ask for — find a grant the approver never gave for that
+        content. Re-asking costs one click; a silently widened approval costs whatever the
+        tool does.
         """
+        self._refusals.pop(thread_ts, None)
         grant = self.state.get("approved_threads", {}).get(thread_ts)
         if grant is None:
-            self._refusals.pop(thread_ts, None)
             return False
-
-        approved_hash = grant.get("scope_hash", "unrecorded")
-        if approved_hash == "":
+        problem = self._grant_problem(thread_ts, grant)
+        if not problem:
             return True
-
-        current: "str | None" = None
-        if approved_hash is not None:
-            current, _files = self._read_scope(thread_ts)
-            if current is not None and current == ("" if approved_hash == "unrecorded"
-                                                   else approved_hash):
-                return True
-
         self.state.get("approved_threads", {}).pop(thread_ts, None)
-        if approved_hash is None:
-            self._refusals[thread_ts] = (
-                "the harness could not read this thread's changed files when it was approved, "
-                "so nothing shows which files that approval covers"
-            )
-            why = "files unreadable when it was pinned"
-        elif current is None:
-            self._refusals[thread_ts] = (
-                "the harness could not read this thread's changed files just now, so it cannot "
-                "tell whether they are still the approved ones, and that approval was dropped"
-            )
-            why = "files unreadable at the check"
-        elif approved_hash != "unrecorded":
-            self._refusals[thread_ts] = (
-                "the approved files changed after the approval, so that grant no longer "
-                "covers what you are about to do"
-            )
-            why = "worktree changed after the grant"
-        else:
-            self._refusals[thread_ts] = (
-                "that approval was stored without a record of the files it covers, so it "
-                "cannot be matched to the files changed now"
-            )
-            why = "stored by an older version without a file fingerprint"
-        self.harness.log(f"approval for thread {thread_ts} went stale ({why}) — re-asking is required")
+        self._refusals[thread_ts] = problem
+        self.harness.log(f"approval for thread {thread_ts} dropped, re-asking is required: {problem}")
         self.save_state()
         return False
 

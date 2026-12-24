@@ -24,7 +24,8 @@
    and says so in its startup log. Slack does the same.
 4. **One click, one call, one thread.** The grant is the same `state["approved_threads"]`
    entry Slack uses, keyed by the Discord thread id, spent on the tool's first success,
-   and pinned to the thread's worktree contents (a change after the click invalidates it).
+   and pinned to the thread's worktree contents as they were when the card was posted (a
+   later change invalidates it, whether it came before or after the click).
    Those functions are shared with Slack, not copied, so the two cannot drift.
 5. **A decided ask cannot be decided again.** The pending ask is removed before the first
    await, so a double click finds nothing; the buttons are removed from the message.

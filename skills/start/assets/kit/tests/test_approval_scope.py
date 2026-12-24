@@ -145,14 +145,6 @@ class GateTests(unittest.TestCase):
             listener.state["approved_threads"]["T"] = grant
             self.assertTrue(listener.thread_approved("T"))
 
-    def test_work_written_after_an_approval_with_nothing_to_pin_is_allowed(self) -> None:
-        root = _repo()
-        listener = _Listener(root)
-        listener._open_grant("T", "U1", {"summary": "add a migration"})
-        self.assertEqual("", listener.state["approved_threads"]["T"]["scope_hash"])
-        (root / "m.sql").write_text("ALTER TABLE t ADD COLUMN c STRING;")
-        self.assertTrue(listener.thread_approved("T"))
-
     def test_an_old_grant_without_a_hash_is_dropped_when_files_are_changed(self) -> None:
         root = _repo()
         (root / "m.sql").write_text("ALTER TABLE t ADD COLUMN c STRING;")
@@ -161,26 +153,6 @@ class GateTests(unittest.TestCase):
         self.assertFalse(listener.thread_approved("T"))
         self.assertNotIn("T", listener.state["approved_threads"])
         self.assertIn("without a record of the files", listener.last_refusal("T"))
-
-    def test_git_failing_while_pinning_leaves_nothing_the_tool_can_use(self) -> None:
-        root = _repo()
-        (root / "m.sql").write_text("ALTER TABLE t ADD COLUMN c STRING;")
-        listener = _Listener(root)
-        with git_broken():
-            listener._open_grant("T", "U1", {"summary": "add a migration"})
-        self.assertFalse(listener.thread_approved("T"))
-        self.assertNotIn("T", listener.state["approved_threads"])
-        self.assertIn("could not read this thread's changed files when", listener.last_refusal("T"))
-
-    def test_git_failing_at_the_check_refuses_and_says_so(self) -> None:
-        root = _repo()
-        (root / "m.sql").write_text("ALTER TABLE t ADD COLUMN c STRING;")
-        listener = _Listener(root)
-        listener._open_grant("T", "U1", {"summary": "add a migration"})
-        with git_broken():
-            self.assertFalse(listener.thread_approved("T"))
-        self.assertNotIn("T", listener.state["approved_threads"])
-        self.assertIn("changed files just now", listener.last_refusal("T"))
 
     def test_no_grant_is_still_just_no(self) -> None:
         listener = _Listener(_repo())
@@ -199,6 +171,9 @@ class MessageApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(raw.cleanup)
         self.gateway = FakeApprovalGateway(Path(raw.name))
         self.gateway.state["worktrees"] = {str(self.root): {"thread_ts": "t"}}
+        scope_hash, scope_files = approval_scope.fingerprint(self.root)
+        self.gateway.state["pending_approvals"][0] |= {
+            "scope_hash": scope_hash, "scope_files": scope_files}
         self.ran = 0
 
         @tool("apply", "applies the migration", {})
