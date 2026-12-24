@@ -58,7 +58,7 @@ def _portrait_src(harness: "Harness", portrait: str) -> str:
         return ""
 
 
-def snapshot(harness: "Harness", state: dict, hub: DesktopHub) -> dict:
+def snapshot(harness: "Harness", state: dict, hub: DesktopHub, listener=None) -> dict:
     main_key = harness.main_persona.key
     personas = [
         {"key": p.key, "display": p.display, "main": p.key == main_key,
@@ -71,7 +71,19 @@ def snapshot(harness: "Harness", state: dict, hub: DesktopHub) -> dict:
         "pending_approvals": pending_view(state),
         "last_event_id": hub.recent[-1]["id"] if hub.recent else 0,
         "recent": list(hub.recent),
+        "slack": _slack_link(harness, listener),
     }
+
+
+def _slack_link(harness: "Harness", listener) -> dict | None:
+    """Where the window's "open in Slack" goes: the home channel, once Slack has said
+    which workspace it is. None until then, or when the harness has no Slack."""
+    team = getattr(listener, "team_id", "")
+    slack = getattr(harness, "slack", None)
+    channel = slack.channel if slack is not None else None
+    if not team or not channel:
+        return None
+    return {"team": team, "channel": channel}
 
 
 class DesktopServer:
@@ -135,7 +147,7 @@ class DesktopServer:
     # --- handlers --------------------------------------------------------------
 
     async def _snapshot(self, request: web.Request) -> web.Response:
-        return web.json_response(snapshot(self.harness, self.state, self.hub),
+        return web.json_response(snapshot(self.harness, self.state, self.hub, self.listener),
                                  dumps=lambda o: json.dumps(o, ensure_ascii=False))
 
     def _channel_call(self, name: str):

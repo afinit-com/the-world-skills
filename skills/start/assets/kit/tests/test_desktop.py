@@ -112,6 +112,14 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         body = await (await self.client.get("/snapshot", headers=self.auth)).json()
         self.assertEqual(body["pending_approvals"][0]["summary"], full)
 
+    async def test_slack_link_appears_once_slack_named_the_workspace(self):
+        body = await (await self.client.get("/snapshot", headers=self.auth)).json()
+        self.assertIsNone(body["slack"])  # no listener yet: nothing to link to
+        self.server.listener = SimpleNamespace(team_id="T123")
+        self.server.harness.slack = SimpleNamespace(channel="C456")
+        body = await (await self.client.get("/snapshot", headers=self.auth)).json()
+        self.assertEqual(body["slack"], {"team": "T123", "channel": "C456"})
+
     async def test_cors_answers_only_the_desktop_origin(self):
         ok = await self.client.get("/snapshot", headers={**self.auth, "Origin": "tauri://localhost"})
         self.assertEqual(ok.headers.get("Access-Control-Allow-Origin"), "tauri://localhost")

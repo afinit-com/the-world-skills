@@ -27,8 +27,9 @@ which cannot set headers. The Host must be `127.0.0.1` or `localhost`. CORS answ
 `DesktopConfig.allowed_origins` (Tauri's webview origins by default).
 
 - `GET /snapshot`: `personas` (key, display, main, portrait as a URL or data URI),
-  `pending_approvals`, `recent` events and `last_event_id`. An ask's `summary` is the
-  text on its Slack card, including the files it covers.
+  `pending_approvals`, `recent` events, `last_event_id`, and `slack`: `{"team",
+  "channel"}` for linking to the home channel, or `null` until Slack has connected.
+  An ask's `summary` is the text on its Slack card, including the files it covers.
 - `POST /say` `{"text", "thread_ts"?, "to"?}`: talk to the bots. Returns `202`
   `{"ts", "thread_ts", "to"}` at once; the answer arrives as a `say` event. `to` is a
   persona key (default: the thread's owner, else the main persona); omit `thread_ts` to

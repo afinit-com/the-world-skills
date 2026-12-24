@@ -134,6 +134,7 @@ class SlackListener(PostingMixin, ApprovalMixin, MentionMixin, DesktopInputMixin
         # msg ts -> guest channel, for a mention that arrived there (channel_of).
         self._guest_ts: dict[str, str] = {}
         self._desktop_turns: set[asyncio.Task] = set()
+        self.team_id = ""  # from auth_test; the desktop window links into the workspace with it
 
     @property
     def enabled(self) -> bool:
@@ -154,6 +155,7 @@ class SlackListener(PostingMixin, ApprovalMixin, MentionMixin, DesktopInputMixin
 
         mark_decisions_live(self.harness)
         self.bot_user_id = auth["user_id"]
+        self.team_id = auth.get("team_id", "")
         main_key = self.harness.main_persona.key
         if main_key in self.identities:
             self.identities[main_key]["user_id"] = self.bot_user_id
