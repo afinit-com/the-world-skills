@@ -742,7 +742,8 @@ class Agent:
                                     # True would make it the one built-in an agent gets
                                     # by forgetting a keyword — exactly backwards. Flip
                                     # it per-agent, with a comment saying why the scoped
-                                    # tools don't cover the job.
+                                    # tools don't cover the job. Refused in a harness with
+                                    # desktop= (world/desktop/hub.py: bash_conflict).
     heartbeat_fields: list[str] = field(default_factory=list)  # state keys shown in HEARTBEAT.md
     write_scope: tuple[str, ...] = ()  # repo-relative dirs this agent may write to.
                                     # PRIMARY enforcement is the agent's own scoped write
@@ -1106,7 +1107,8 @@ class DesktopConfig:
 
     Passing this to `Harness(desktop=...)` turns it on; None (the default) leaves the
     harness exactly as it was. The server binds 127.0.0.1 only and writes its URL and
-    token to `.the-world/desktop.json`, which the desktop app reads."""
+    token to `.the-world/desktop.json`, which the desktop app reads. A harness with an
+    `allow_bash=True` agent refuses to start with it: that agent could read the token."""
 
     port: int = 0  # 0 → the OS picks a free port; the chosen one goes in desktop.json
     # The desktop app's webview origins, for CORS. Tauri 2 serves its frontend from

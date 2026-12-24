@@ -23,6 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Awaitable, Callable
 
+from .desktop import bash_conflict
 from .env import load_harness_env
 from .process.orchestrator import poll_loop
 from .process.runlog import RUN_LOG_MAX_BYTES
@@ -322,7 +323,13 @@ class Harness:
         for agent in agents:
             if any(a.name == agent.name for a in self.agents):
                 raise ValueError(f"duplicate agent name: {agent.name}")
+            self._refuse_desktop_with_bash(agent)
             self.agents.append(agent)
+
+    def _refuse_desktop_with_bash(self, *agents: Agent) -> None:
+        conflict = bash_conflict(self, agents)
+        if conflict:
+            raise ValueError(conflict)
 
     def tick_task(self, interval: str | int, name: str | None = None):
         def deco(fn):
@@ -687,6 +694,11 @@ class Harness:
     async def _main_async(self, args) -> None:
         # Slack remains the first channel adapter, but importing world or constructing a
         # core-only harness must not require slack-sdk.
+        #
+        # register() has refused this already, unless `desktop` or an agent was changed
+        # after it. --once and --dry-run open no port, but are refused as well: another
+        # process of this harness may be serving the window right now.
+        self._refuse_desktop_with_bash(*self.agents)
         self._preflight()
 
         # Sync plugin marketplaces once at startup so the very first tick already has them,

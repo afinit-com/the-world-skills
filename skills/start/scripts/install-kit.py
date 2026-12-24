@@ -15,7 +15,8 @@ hooks get registered without clobbering a settings.json that was already there.
 The choices are recorded in `project-profile.json` and only what they need is copied: a
 Codex-only harness gets no Claude runner or hooks, a Slack-only one no Discord gateway,
 one without `--desktop on` no desktop companion server. A re-run without a flag keeps
-what the profile already says, so an upgrade does not quietly widen or narrow a harness. world/profile.py reads the same file at runtime.
+what the profile already says, so an upgrade does not quietly widen or narrow a harness.
+world/profile.py reads the same file at runtime.
 
 Ownership is the whole point of the split below:
 

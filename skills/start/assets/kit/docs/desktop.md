@@ -97,7 +97,22 @@ An ask is decided once, whichever of the window and Slack comes first. `403` als
 `APPROVER_SLACK_ID` that is listed as the driver or a guest bot, and a harness that has only
 a co-approver or `approvers_env`: neither says who is sitting at the window.
 
+## Never together with `allow_bash`
+
 `desktop.json` keeps other users of the computer out, but not programs running as you. An
-agent with `allow_bash=True`, or a tool that can read `.the-world/`, could take the token
-and approve its own request. `allow_bash` is off by default. Leave `desktop=` off in a
-harness where such an agent also depends on approvals.
+agent with Bash could read the token and approve its own request, so a harness has either
+the window or such an agent. With `desktop=` set and any agent on `allow_bash=True`:
+
+- `Harness.register()` raises and names the agent, so `harness.py` stops before it starts;
+- starting checks again, `--once` and `--dry-run` included, in case either setting was
+  changed after registering;
+- a run is refused as `blocked` if an agent gains Bash while the harness is running.
+
+To fix it, give the agent scoped tools instead of Bash, or remove `desktop=`. Installing
+with `--desktop on` changes nothing for an agent with Bash until `desktop=` is added.
+
+What this does not cover is anything else that runs as you: a tool that can read
+`.the-world/`, a plugin given to an agent with `allow_plugins=True`, or an agent with Bash
+in another harness on the same computer. The same goes for this harness started a second
+time with other settings while the first still serves the window, so stop it before changing
+`harness.py`. Keep all of these away from a harness whose approvals matter.

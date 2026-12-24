@@ -90,6 +90,23 @@ def publish(harness, kind: str, **fields) -> None:
         hub.publish(kind, **fields)
 
 
+def bash_conflict(harness, agents) -> str:
+    """Why `agents` may not run in this harness, or "" when they may.
+
+    🔒 The window approves with the token in .the-world/desktop.json, and an agent with raw
+    Bash runs as the user who can read that file. With both on, an agent could approve its
+    own request, so the harness has one or the other. Harness asks this when an agent is
+    registered and again at startup, and run_agent_oneshot before each run."""
+    if getattr(harness, "desktop", None) is None:
+        return ""
+    names = ", ".join(agent.name for agent in agents if agent.allow_bash)
+    if not names:
+        return ""
+    return (f"desktop= and allow_bash=True cannot be on together ({names}): an agent with Bash "
+            "can read the desktop token and approve its own request. Give the agent scoped "
+            "tools instead of Bash, or remove desktop= (docs/desktop.md)")
+
+
 def pending_view(state: dict) -> list[dict]:
     """What a window shows of state["pending_approvals"] — the ask, never the grant.
 

@@ -16,6 +16,7 @@ from world.desktop.hub import SUBSCRIBER_QUEUE
 from world.desktop.server import DesktopServer
 from world.process.ledger import mark_decisions_live
 from world.process.orchestrator import flush_run_log
+from world.process.spawn import run_agent_oneshot
 from world.slack.blocks import card
 from world.slack.desktop_input import MIRROR_EVENT
 from world.slack.listener import MAX_BOT_HOPS, SlackListener
@@ -23,8 +24,11 @@ from world.slack.ui import ToolTrail
 from world.toolkit import result, tool
 from world.types import (
     ENGLISH_APPROVAL_PHRASES,
+    Agent,
     DesktopConfig,
     Persona,
+    PollTrigger,
+    RunResult,
     SlackConfig,
     StatusPhrases,
 )
@@ -221,6 +225,82 @@ ENV = {
 HOME, GUEST, RELAY, APPROVER, PERSON = (
     "C0HOME000", "C0GUEST00", "C0RELAY00", "U0APPROVE", "U0PERSON0")
 OURS, DURI = "U0MINA00", "U0DURI"
+
+
+class NeverWithBashTests(unittest.IsolatedAsyncioTestCase):
+    """An agent with Bash could read the token and approve its own request."""
+
+    def harness(self, *, desktop: bool = True):
+        from world import Harness
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name).resolve()
+        for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@example.com",
+                                      "commit", "-q", "--allow-empty", "-m", "x"]):
+            subprocess.run(["git", *args], cwd=home, check=True)
+        h = Harness(name="w", home=home, desktop=DesktopConfig() if desktop else None)
+        self.logged = []
+        h.log = self.logged.append
+        return h
+
+    @staticmethod
+    def agent(name: str = "digger", *, allow_bash: bool = True) -> Agent:
+        return Agent(name, PollTrigger(lambda *_: None), allow_bash=allow_bash)
+
+    async def assert_refuses_to_start(self, h) -> None:
+        for flags in ({}, {"once": True}, {"once": True, "dry_run": True}):
+            args = SimpleNamespace(**{"once": False, "dry_run": False, "no_slack": True,
+                                      "tick_interval": 60, **flags})
+            with self.subTest(flags), self.assertRaisesRegex(ValueError, "allow_bash=True.*digger"):
+                await asyncio.wait_for(h._main_async(args), 30)
+            self.assertFalse((h.home / ".the-world" / "desktop.json").exists())
+            self.assertFalse(h.state_path.exists())  # refused before anything was touched
+
+    async def test_registering_an_agent_with_bash_is_refused_by_name(self):
+        h = self.harness()
+        with self.assertRaisesRegex(ValueError, r"allow_bash=True.*\(digger\).*approve its own"):
+            h.register(self.agent("reader", allow_bash=False), self.agent())
+        self.assertEqual([a.name for a in h.agents], ["reader"])
+
+    async def test_bash_given_after_registering_is_refused_at_start(self):
+        h = self.harness()
+        agent = self.agent(allow_bash=False)
+        h.register(agent)
+        agent.allow_bash = True
+        await self.assert_refuses_to_start(h)
+
+    async def test_a_desktop_given_after_registering_is_refused_at_start(self):
+        h = self.harness(desktop=False)
+        h.register(self.agent())
+        h.desktop = DesktopConfig()
+        await self.assert_refuses_to_start(h)
+
+    async def test_an_agent_put_on_the_list_by_hand_is_refused_at_start(self):
+        h = self.harness()
+        h.agents.append(self.agent())
+        await self.assert_refuses_to_start(h)
+
+    async def test_an_agent_given_bash_while_running_does_not_run(self):
+        h = self.harness()
+        h.runner = SimpleNamespace(provider="fake", run=AsyncMock(return_value=RunResult("ok", "hi")))
+        for dry_run in (False, True):
+            refused = await run_agent_oneshot(h, self.agent(), "dig", dry_run=dry_run)
+            self.assertEqual(refused.status, "blocked")
+            self.assertIn("approve its own request", refused.result_text)
+        h.runner.run.assert_not_awaited()
+        self.assertTrue(any("refused to spawn" in line for line in self.logged))
+        ran = await run_agent_oneshot(h, self.agent(allow_bash=False), "read")
+        self.assertEqual(ran.status, "ok")
+
+    async def test_either_one_alone_is_fine(self):
+        for desktop in (True, False):
+            h = self.harness(desktop=desktop)
+            h.runner = SimpleNamespace(provider="fake", run=AsyncMock(return_value=RunResult("ok", "hi")))
+            agent = self.agent(allow_bash=not desktop)
+            h.register(agent)
+            await h._main_async(SimpleNamespace(once=True, dry_run=True, no_slack=True, tick_interval=60))
+            self.assertEqual((await run_agent_oneshot(h, agent, "dig")).status, "ok")
 
 
 class FakeSlack:

@@ -20,6 +20,7 @@ from .state import save_state
 from .task import read as read_task
 from .task import task_work_dir
 from ..context import current_task, reset_current_worktree, set_current_worktree
+from ..desktop import bash_conflict
 from ..runners.base import ToolCallback, ToolDoneCallback, reports_tool_done
 from ..types import MESSAGE_FORMAT, Agent, RunResult, voice_clause
 
@@ -128,6 +129,13 @@ async def run_agent_oneshot(
     `on_tool_done` reaches the runner only when it takes one (runners.base.
     reports_tool_done). It is display timing, so a runner without it is not an error.
     """
+
+    # Startup refused every registered agent this applies to. This door also holds for an
+    # agent changed while the harness runs, or handed straight to this function.
+    conflict = bash_conflict(harness, [agent])
+    if conflict:
+        harness.log(f"{agent.name}: refused to spawn: {conflict}")
+        return RunResult(status="blocked", result_text=conflict)
 
     if dry_run:
         where = " in its own worktree" if agent.mutates else ""

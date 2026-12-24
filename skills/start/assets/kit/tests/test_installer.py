@@ -468,6 +468,44 @@ assert os.path.isfile(".the-world/agent-scope.json") and not os.path.exists(".cl
             self.install(target, "--desktop", "off")
             self.assertEqual((server.exists(), doc.exists(), hub.is_file()), (False, False, True))
 
+    def test_an_installed_harness_never_starts_with_the_desktop_and_bash(self) -> None:
+        # Every order the two can arrive in: Bash first and the desktop by a later re-run
+        # and edit, the desktop first and Bash by a later edit, or both at once.
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "harness"
+            env = dict(os.environ, WORLD_ENV_FILE=str(target / "absent.env"))
+            env.pop("PYTHONPATH", None)
+
+            def start(*, desktop: bool, bash: bool) -> subprocess.CompletedProcess:
+                (target / "harness.py").write_text(
+                    "import os, sys\n"
+                    "sys.path.insert(0, os.getcwd())\n"
+                    "from world import Agent, DesktopConfig, Harness, PollTrigger\n"
+                    f"h = Harness(name='w', home=os.getcwd(), desktop={'DesktopConfig()' if desktop else None})\n"
+                    f"h.register(Agent('digger', PollTrigger(lambda *_: None), allow_bash={bash}))\n"
+                    "h.main()\n")
+                return subprocess.run([sys.executable, "-I", "harness.py", "--once", "--dry-run", "--no-slack"],
+                                      cwd=target, env=env, capture_output=True, text=True)
+
+            def assert_starts(**on) -> None:
+                run = start(**on)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+            def assert_refused() -> None:
+                run = start(desktop=True, bash=True)
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+                self.assertIn("desktop= and allow_bash=True cannot be on together (digger)", run.stderr)
+
+            self.install(target)
+            assert_starts(desktop=False, bash=True)
+            self.install(target, "--desktop", "on")
+            assert_starts(desktop=False, bash=True)  # installed, not yet turned on
+            assert_refused()
+            assert_starts(desktop=True, bash=False)
+            assert_refused()
+            self.install(target)  # an upgrade does not lift it
+            assert_refused()
+
     def test_a_kit_checkout_without_a_profile_keeps_everything(self) -> None:
         from world import profile
         if profile.PROFILE:

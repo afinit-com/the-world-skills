@@ -166,8 +166,8 @@ class DesktopInputMixin:
         """Approve or deny the open ask whose card is `msg_ts`, as the approver.
 
         🔒 The window is trusted as the approver because it holds the desktop token, which
-        only this harness's OS user can read (desktop.json is owner-only; an agent with
-        allow_bash runs as that user too, see docs/desktop.md). The
+        only this harness's OS user can read (desktop.json is owner-only, and a harness
+        with an allow_bash agent does not start with a desktop, see docs/desktop.md). The
         approver it stands for still has to pass is_approver, the check a click passes
         (desktop_person), and it fails closed the same way: with no APPROVER_SLACK_ID there
         is no one to decide as, so nothing is decided. A co_approver alone is a relay bot,
