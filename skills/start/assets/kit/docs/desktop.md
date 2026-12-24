@@ -69,8 +69,8 @@ same approver.
 
 ## Who the window speaks as
 
-The primary approver (`APPROVER_SLACK_ID`): only the user running the harness can read the
-token in `desktop.json`, and that ID is the person the harness knows. A message from the
+The primary approver (`APPROVER_SLACK_ID`): only the user account running the harness can
+read the token in `desktop.json`, and that ID is the person the harness knows. A message from the
 window follows the same rules as that person's mention in the home channel. It resets the
 thread's bot-hop budget, and with `escalate_human_mentions` on it is passed to the
 co-approver bot. It never counts as the driver or a guest bot. With no approver set, or one
@@ -96,3 +96,8 @@ turn are the same. Two things name the way it was made. The `ledger.jsonl` line 
 An ask is decided once, whichever of the window and Slack comes first. `403` also covers an
 `APPROVER_SLACK_ID` that is listed as the driver or a guest bot, and a harness that has only
 a co-approver or `approvers_env`: neither says who is sitting at the window.
+
+`desktop.json` keeps other users of the computer out, but not programs running as you. An
+agent with `allow_bash=True`, or a tool that can read `.the-world/`, could take the token
+and approve its own request. `allow_bash` is off by default. Leave `desktop=` off in a
+harness where such an agent also depends on approvals.
