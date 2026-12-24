@@ -25,6 +25,12 @@ def _repo() -> Path:
     return root
 
 
+def git_broken():
+    """git answers every call with a failure, as it does on a damaged worktree."""
+    failed = subprocess.CompletedProcess([], 128, "", "fatal: not a git repository")
+    return patch("world.process.approval_scope.subprocess.run", return_value=failed)
+
+
 class ChangedFilesTests(unittest.TestCase):
     def test_reports_modified_and_untracked(self) -> None:
         root = _repo()
@@ -49,10 +55,25 @@ class ChangedFilesTests(unittest.TestCase):
         self.assertIn("zzz.txt", files)
         self.assertNotIn(".txt", files)     # "a.txt" mangled by a 3-char slice
 
-    def test_no_repo_and_no_changes_both_pin_nothing(self) -> None:
+    def test_no_worktree_and_no_changes_both_pin_nothing(self) -> None:
         self.assertEqual(("", []), approval_scope.fingerprint(None))
-        self.assertEqual(("", []), approval_scope.fingerprint(Path(tempfile.mkdtemp())))
         self.assertEqual(("", []), approval_scope.fingerprint(_repo()))
+
+    def test_a_worktree_git_cannot_read_is_not_an_unchanged_one(self) -> None:
+        enclosing = _repo()
+        (enclosing / ".gitignore").write_text("trees/\n")
+        broken = enclosing / "trees" / "one"  # its own .git is gone; the outer repo's is not
+        broken.mkdir(parents=True)
+        for unreadable in (Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp()) / "gone", broken):
+            with self.subTest(unreadable.name), \
+                    self.assertRaises(approval_scope.ScopeUnreadableError):
+                approval_scope.fingerprint(unreadable)
+        root = _repo()
+        for failure in (OSError("no git"), subprocess.TimeoutExpired("git", 30)):
+            with self.subTest(repr(failure)), \
+                    patch("world.process.approval_scope.subprocess.run", side_effect=failure), \
+                    self.assertRaises(approval_scope.ScopeUnreadableError):
+                approval_scope.fingerprint(root)
 
     def test_fingerprint_follows_content_not_filenames(self) -> None:
         root = _repo()
@@ -88,9 +109,10 @@ class GateTests(unittest.TestCase):
         (root / "m.sql").write_text("ALTER TABLE t ADD COLUMN c STRING;")
         listener = _Listener(root)
         scope_hash, _ = approval_scope.fingerprint(root)
-        listener.state["approved_threads"]["T"] = {"by": "U1", "scope_hash": scope_hash}
-        self.assertTrue(listener.thread_approved("T"))
-        self.assertTrue(listener.thread_approved("T"))  # checking twice must not consume
+        listener.state["approved_threads"]["T"] = [
+            {"by": "U1", "tool": "apply", "scope_hash": scope_hash}]
+        self.assertTrue(listener.thread_approved("T", "apply"))
+        self.assertTrue(listener.thread_approved("T", "apply"))  # checking twice must not consume
 
     def test_editing_the_approved_file_drops_the_grant(self) -> None:
         root = _repo()
@@ -98,10 +120,11 @@ class GateTests(unittest.TestCase):
         target.write_text("ALTER TABLE t ADD COLUMN c STRING;")
         listener = _Listener(root)
         scope_hash, _ = approval_scope.fingerprint(root)
-        listener.state["approved_threads"]["T"] = {"by": "U1", "scope_hash": scope_hash}
+        listener.state["approved_threads"]["T"] = [
+            {"by": "U1", "tool": "apply", "scope_hash": scope_hash}]
 
         target.write_text("DROP TABLE t;")
-        self.assertFalse(listener.thread_approved("T"))
+        self.assertFalse(listener.thread_approved("T", "apply"))
         # Dropped, not just reported: a later call must not find it again.
         self.assertNotIn("T", listener.state["approved_threads"])
         self.assertIn("changed after the approval", listener.last_refusal("T"))
@@ -112,37 +135,14 @@ class GateTests(unittest.TestCase):
         (root / "m.sql").write_text("x")
         listener = _Listener(root)
         scope_hash, _ = approval_scope.fingerprint(root)
-        listener.state["approved_threads"]["T"] = {"by": "U1", "scope_hash": scope_hash}
+        listener.state["approved_threads"]["T"] = [
+            {"by": "U1", "tool": "apply", "scope_hash": scope_hash}]
         (root / "sneaky.sql").write_text("DROP TABLE t;")
-        self.assertFalse(listener.thread_approved("T"))
-
-    def test_an_unpinned_grant_behaves_as_before(self) -> None:
-        """With no worktree to pin against, an old grant and a new one both stand."""
-        for grant in ({"by": "U1"}, {"by": "U1", "scope_hash": ""}):
-            listener = _Listener(Path(tempfile.mkdtemp()))
-            listener.state["approved_threads"]["T"] = grant
-            self.assertTrue(listener.thread_approved("T"))
-
-    def test_work_written_after_an_approval_with_nothing_to_pin_is_allowed(self) -> None:
-        root = _repo()
-        listener = _Listener(root)
-        listener._open_grant("T", "U1", {"summary": "add a migration"})
-        self.assertEqual("", listener.state["approved_threads"]["T"]["scope_hash"])
-        (root / "m.sql").write_text("ALTER TABLE t ADD COLUMN c STRING;")
-        self.assertTrue(listener.thread_approved("T"))
-
-    def test_an_old_grant_without_a_hash_is_dropped_when_files_are_changed(self) -> None:
-        root = _repo()
-        (root / "m.sql").write_text("ALTER TABLE t ADD COLUMN c STRING;")
-        listener = _Listener(root)
-        listener.state["approved_threads"]["T"] = {"by": "U1"}
-        self.assertFalse(listener.thread_approved("T"))
-        self.assertNotIn("T", listener.state["approved_threads"])
-        self.assertIn("without a record of the files", listener.last_refusal("T"))
+        self.assertFalse(listener.thread_approved("T", "apply"))
 
     def test_no_grant_is_still_just_no(self) -> None:
         listener = _Listener(_repo())
-        self.assertFalse(listener.thread_approved("T"))
+        self.assertFalse(listener.thread_approved("T", "apply"))
         self.assertEqual("", listener.last_refusal("T"))
 
 
@@ -157,6 +157,9 @@ class MessageApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(raw.cleanup)
         self.gateway = FakeApprovalGateway(Path(raw.name))
         self.gateway.state["worktrees"] = {str(self.root): {"thread_ts": "t"}}
+        scope_hash, scope_files = approval_scope.fingerprint(self.root)
+        self.gateway.state["pending_approvals"][0] |= {
+            "tool": "apply", "scope_hash": scope_hash, "scope_files": scope_files}
         self.ran = 0
 
         @tool("apply", "applies the migration", {})
@@ -165,8 +168,8 @@ class MessageApprovalTests(unittest.IsolatedAsyncioTestCase):
             return result(0, "applied")
 
         self.gated = make_approval_gated(
-            apply, is_approved=lambda: self.gateway.thread_approved("t"),
-            consume=lambda: self.gateway.consume_thread_approval("t"),
+            apply, is_approved=lambda: self.gateway.thread_approved("t", "apply"),
+            consume=lambda: self.gateway.consume_thread_approval("t", "apply"),
             refusal=lambda: self.gateway.last_refusal("t"),
         )
 

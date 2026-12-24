@@ -441,6 +441,10 @@ class ApprovalPhrases:
     # The card's file line (approval_scope.describe): {n} files, {shown} = their names.
     scope_files: str = "대상 {n}개 파일: {shown}"
     more_files: str = " 외 {n}개"
+    # In place of the file line when the thread's worktree could not be read.
+    scope_unreadable: str = (
+        "⚠️ 바뀐 파일을 읽지 못해서, 승인해도 도구가 실행되지 않고 다시 요청하게 됩니다."
+    )
 
 
 
@@ -502,6 +506,10 @@ ENGLISH_APPROVAL_PHRASES = ApprovalPhrases(
     button_not_ours="This harness does not handle this button.",
     scope_files="{n} file(s) covered: {shown}",
     more_files=" and {n} more",
+    scope_unreadable=(
+        "⚠️ The changed files could not be read, so an approval will not let the tool run; "
+        "it will have to be requested again."
+    ),
 )
 """A ready English set, so a harness need not retype one. The Korean set is
 ApprovalPhrases() itself."""

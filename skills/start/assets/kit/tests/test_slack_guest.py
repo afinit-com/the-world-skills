@@ -283,7 +283,7 @@ class GuestThreadTests(unittest.IsolatedAsyncioTestCase):
             "type": "block_actions", "user": {"id": "U0AAAAAAA"},
             "actions": [{"action_id": "world_approve", "value": f"{GUEST}:90.0|main"}],
             "message": {"ts": "200.1", "thread_ts": "90.0", "blocks": []}})
-        self.assertEqual("U0AAAAAAA", obj.state["approved_threads"]["90.0"]["by"])
+        self.assertEqual("U0AAAAAAA", obj.state["approved_threads"]["90.0"][0]["by"])
         self.assertEqual(GUEST, obj.web.chat_update.call_args.kwargs["channel"])
         obj._handle_mention.assert_awaited_once()          # the waiting tool gets its turn
         self.assertEqual("90.0", obj._handle_mention.call_args.args[0])
