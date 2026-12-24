@@ -25,6 +25,12 @@ def _repo() -> Path:
     return root
 
 
+def git_broken():
+    """git answers every call with a failure, as it does on a damaged worktree."""
+    failed = subprocess.CompletedProcess([], 128, "", "fatal: not a git repository")
+    return patch("world.process.approval_scope.subprocess.run", return_value=failed)
+
+
 class ChangedFilesTests(unittest.TestCase):
     def test_reports_modified_and_untracked(self) -> None:
         root = _repo()
@@ -49,10 +55,25 @@ class ChangedFilesTests(unittest.TestCase):
         self.assertIn("zzz.txt", files)
         self.assertNotIn(".txt", files)     # "a.txt" mangled by a 3-char slice
 
-    def test_no_repo_and_no_changes_both_pin_nothing(self) -> None:
+    def test_no_worktree_and_no_changes_both_pin_nothing(self) -> None:
         self.assertEqual(("", []), approval_scope.fingerprint(None))
-        self.assertEqual(("", []), approval_scope.fingerprint(Path(tempfile.mkdtemp())))
         self.assertEqual(("", []), approval_scope.fingerprint(_repo()))
+
+    def test_a_worktree_git_cannot_read_is_not_an_unchanged_one(self) -> None:
+        enclosing = _repo()
+        (enclosing / ".gitignore").write_text("trees/\n")
+        broken = enclosing / "trees" / "one"  # its own .git is gone; the outer repo's is not
+        broken.mkdir(parents=True)
+        for unreadable in (Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp()) / "gone", broken):
+            with self.subTest(unreadable.name), \
+                    self.assertRaises(approval_scope.ScopeUnreadableError):
+                approval_scope.fingerprint(unreadable)
+        root = _repo()
+        for failure in (OSError("no git"), subprocess.TimeoutExpired("git", 30)):
+            with self.subTest(repr(failure)), \
+                    patch("world.process.approval_scope.subprocess.run", side_effect=failure), \
+                    self.assertRaises(approval_scope.ScopeUnreadableError):
+                approval_scope.fingerprint(root)
 
     def test_fingerprint_follows_content_not_filenames(self) -> None:
         root = _repo()
@@ -119,7 +140,8 @@ class GateTests(unittest.TestCase):
     def test_an_unpinned_grant_behaves_as_before(self) -> None:
         """With no worktree to pin against, an old grant and a new one both stand."""
         for grant in ({"by": "U1"}, {"by": "U1", "scope_hash": ""}):
-            listener = _Listener(Path(tempfile.mkdtemp()))
+            listener = _Listener(_repo())
+            listener.state["worktrees"] = {}
             listener.state["approved_threads"]["T"] = grant
             self.assertTrue(listener.thread_approved("T"))
 
@@ -139,6 +161,26 @@ class GateTests(unittest.TestCase):
         self.assertFalse(listener.thread_approved("T"))
         self.assertNotIn("T", listener.state["approved_threads"])
         self.assertIn("without a record of the files", listener.last_refusal("T"))
+
+    def test_git_failing_while_pinning_leaves_nothing_the_tool_can_use(self) -> None:
+        root = _repo()
+        (root / "m.sql").write_text("ALTER TABLE t ADD COLUMN c STRING;")
+        listener = _Listener(root)
+        with git_broken():
+            listener._open_grant("T", "U1", {"summary": "add a migration"})
+        self.assertFalse(listener.thread_approved("T"))
+        self.assertNotIn("T", listener.state["approved_threads"])
+        self.assertIn("could not read this thread's changed files when", listener.last_refusal("T"))
+
+    def test_git_failing_at_the_check_refuses_and_says_so(self) -> None:
+        root = _repo()
+        (root / "m.sql").write_text("ALTER TABLE t ADD COLUMN c STRING;")
+        listener = _Listener(root)
+        listener._open_grant("T", "U1", {"summary": "add a migration"})
+        with git_broken():
+            self.assertFalse(listener.thread_approved("T"))
+        self.assertNotIn("T", listener.state["approved_threads"])
+        self.assertIn("changed files just now", listener.last_refusal("T"))
 
     def test_no_grant_is_still_just_no(self) -> None:
         listener = _Listener(_repo())

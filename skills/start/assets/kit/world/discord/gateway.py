@@ -207,6 +207,7 @@ class DiscordGateway:
     # on every decision) cannot drift between the two channels.
     _refusals = _Grants._refusals
     thread_worktree = _Grants.thread_worktree
+    _read_scope = _Grants._read_scope
     _open_grant = _Grants._open_grant
     thread_approved = _Grants.thread_approved
     last_refusal = _Grants.last_refusal
@@ -684,8 +685,8 @@ class DiscordGateway:
     async def post_approval_buttons(self, thread_id: str, summary: str, requester: str = "") -> None:
         language = (self.state["threads"].get(thread_id) or {}).get("lang", "")
         ph = thread_approval_phrases(self, language=language)
-        _hash, files = approval_scope.fingerprint(self.thread_worktree(thread_id))
-        scope_line = approval_scope.describe(files, ph)
+        _hash, files = self._read_scope(thread_id)
+        scope_line = ph.scope_unreadable if _hash is None else approval_scope.describe(files, ph)
         summary = clip(summary, 1500)  # before the file list, which must stay visible
         if scope_line:
             summary = f"{summary}\n{scope_line}"

@@ -136,8 +136,9 @@ class ApprovalMixin:
         # later message about it (the click, a typed decision, the resume) matches.
         language = thread_language(self, thread_ts)
         ph = thread_approval_phrases(self, language=language)
-        _hash, scope_files = approval_scope.fingerprint(self.thread_worktree(thread_ts))
-        scope_line = approval_scope.describe(scope_files, ph)
+        _hash, scope_files = self._read_scope(thread_ts)
+        scope_line = (ph.scope_unreadable if _hash is None
+                      else approval_scope.describe(scope_files, ph))
         if scope_line:
             summary = f"{summary}\n{scope_line}"
         for pending in self.state.get("pending_approvals", []):
@@ -328,15 +329,25 @@ class ApprovalMixin:
                 return Path(path)
         return None
 
+    def _read_scope(self, thread_ts: str) -> "tuple[str | None, list[str]]":
+        """approval_scope.fingerprint for this thread, with None as the hash when its
+        worktree could not be read. None is stored as it is: "" means nothing to pin."""
+        try:
+            return approval_scope.fingerprint(self.thread_worktree(thread_ts))
+        except approval_scope.ScopeUnreadableError as exc:
+            self.harness.log(f"approval scope of thread {thread_ts} could not be read: {exc}")
+            return None, []
+
     def _open_grant(self, thread_ts: str, by: str, ask: dict) -> None:
         """Write the grant for one approved ask. Every approval goes through here, by
         button, typed or relayed, on Slack and on Discord, so none can be left unpinned.
 
         The files are pinned as they are when the DECISION arrives. Anything computed
         earlier would miss edits made while the approver was reading. `scope_hash` is
-        always written, and "" means there was nothing to pin: the thread has no worktree,
-        or nothing in it had changed yet (thread_approved says what that allows)."""
-        scope_hash, scope_files = approval_scope.fingerprint(self.thread_worktree(thread_ts))
+        always written. "" means there was nothing to pin: the thread has no worktree, or
+        nothing in it had changed yet. None means the files could not be read
+        (thread_approved says what each allows)."""
+        scope_hash, scope_files = self._read_scope(thread_ts)
         self.state.setdefault("approved_threads", {})[thread_ts] = {
             "by": by,
             "at": time.time(),
@@ -359,10 +370,15 @@ class ApprovalMixin:
         approver never gave for that content. Re-asking costs one click; a silently
         widened approval costs whatever the tool does.
 
-        Two kinds of grant carry no fingerprint, and they are treated differently:
+        A worktree that cannot be read, now or when the grant was pinned, is a refusal too.
+        The grant is dropped like a stale one: kept, it would stay banked beside the new
+        approval the agent is told to ask for.
+
+        Three kinds of grant carry no fingerprint, and they are treated differently:
           `scope_hash` is ""  — there was nothing to pin when it was approved. It stands:
               most gated tools (a ticket edit, a post) touch no file, and work that is
               approved first and written afterwards has no files to compare yet.
+          `scope_hash` is None — the files could not be read when it was pinned. Dropped.
           no `scope_hash` key — stored by a version that did not pin typed and relayed
               approvals. It stands only while the worktree has no changed files. With
               changed files nobody can say whether they are the approved ones, so the
@@ -373,16 +389,31 @@ class ApprovalMixin:
             self._refusals.pop(thread_ts, None)
             return False
 
-        approved_hash = grant.get("scope_hash")
+        approved_hash = grant.get("scope_hash", "unrecorded")
         if approved_hash == "":
             return True
 
-        current, _files = approval_scope.fingerprint(self.thread_worktree(thread_ts))
-        if current == (approved_hash or ""):
-            return True
+        current: "str | None" = None
+        if approved_hash is not None:
+            current, _files = self._read_scope(thread_ts)
+            if current is not None and current == ("" if approved_hash == "unrecorded"
+                                                   else approved_hash):
+                return True
 
         self.state.get("approved_threads", {}).pop(thread_ts, None)
-        if approved_hash:
+        if approved_hash is None:
+            self._refusals[thread_ts] = (
+                "the harness could not read this thread's changed files when it was approved, "
+                "so nothing shows which files that approval covers"
+            )
+            why = "files unreadable when it was pinned"
+        elif current is None:
+            self._refusals[thread_ts] = (
+                "the harness could not read this thread's changed files just now, so it cannot "
+                "tell whether they are still the approved ones, and that approval was dropped"
+            )
+            why = "files unreadable at the check"
+        elif approved_hash != "unrecorded":
             self._refusals[thread_ts] = (
                 "the approved files changed after the approval, so that grant no longer "
                 "covers what you are about to do"
