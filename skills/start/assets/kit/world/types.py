@@ -441,6 +441,20 @@ class ApprovalPhrases:
     # The card's file line (approval_scope.describe): {n} files, {shown} = their names.
     scope_files: str = "대상 {n}개 파일: {shown}"
     more_files: str = " 외 {n}개"
+    # The call an approval will run (process/approval_call.card_lines): {tool} and, under
+    # it, one line per argument. call_any_input is the card's warning that no call was
+    # recorded, so the approval is not tied to an input.
+    call_input: str = "실행할 호출: `{tool}`"
+    call_no_input: str = "실행할 호출: `{tool}` (입력값 없음)"
+    call_any_input: str = (
+        "⚠️ `{tool}`에 넣을 입력값이 기록되지 않았어요. 승인하면 어떤 입력값으로든 한 번 실행할 수 있습니다."
+    )
+    more_chars: str = "… (+{n}자) …"
+    more_args: str = "• 입력값 {n}개 더: {names}"
+    # In place of the file line when the thread's worktree could not be read.
+    scope_unreadable: str = (
+        "⚠️ 바뀐 파일을 읽지 못해서, 승인해도 도구가 실행되지 않고 다시 요청하게 됩니다."
+    )
 
 
 
@@ -502,6 +516,17 @@ ENGLISH_APPROVAL_PHRASES = ApprovalPhrases(
     button_not_ours="This harness does not handle this button.",
     scope_files="{n} file(s) covered: {shown}",
     more_files=" and {n} more",
+    call_input="Will run: `{tool}`",
+    call_no_input="Will run: `{tool}` (no input)",
+    call_any_input=(
+        "⚠️ No input was recorded for `{tool}`. Approving allows one call with any input."
+    ),
+    more_chars="… (+{n} characters) …",
+    more_args="• {n} more argument(s): {names}",
+    scope_unreadable=(
+        "⚠️ The changed files could not be read, so an approval will not let the tool run; "
+        "it will have to be requested again."
+    ),
 )
 """A ready English set, so a harness need not retype one. The Korean set is
 ApprovalPhrases() itself."""

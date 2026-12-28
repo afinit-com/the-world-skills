@@ -19,15 +19,22 @@ import asyncio
 import contextlib
 import re
 import time
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .approval_text import decision_from_text, relay_decision
 from .blocks import text_blocks
 from .post import slack_call, thread_approval_phrases, thread_channel, thread_language
-from .rules import LAST_HOP_NOTE, decision_note
-from ..process import approval_scope
+from .rules import LAST_HOP_NOTE, clip, decision_note, name_requested_tool
+from ..env import redact
+from ..process import approval_call, approval_scope
+from ..process.approval_call import one_line
 from ..process.ledger import LedgerFabricationError, append_ledger
+from ..process.state import thread_grants
+from ..toolkit import make_approval_gated, tool
+from ..tools.bridge import json_schema
 from ..types import ApprovalPhrases
 
 if TYPE_CHECKING:
@@ -54,6 +61,33 @@ def _valid_approvers(slack, phrases) -> str:
         return phrases.approver_count.format(n=others) if others else ""
     valid = ", ".join(f"<@{a}>" for a in named)
     return valid + (phrases.more_approvers.format(n=others) if others else "")
+
+
+@dataclass
+class _GatedTurn:
+    """One turn's approval-gated tools, and the calls of them that were refused, in order."""
+
+    thread_ts: str
+    persona: str
+    tools: dict[str, Any]
+    blocked: list[tuple[str, Any]] = field(default_factory=list)
+
+
+# The turn running in this asyncio task. Per task, so two turns of one persona in one thread
+# cannot put each other's calls on their cards.
+_GATED_TURN: ContextVar["_GatedTurn | None"] = ContextVar("world_gated_turn", default=None)
+
+
+def _escaped(text: str) -> str:
+    """For Slack, so the card shows exactly these characters. Unlike rules._slack_escape it
+    also escapes a value that already reads `&lt;`, which would otherwise show as `<`."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _file_names(files: list[str]) -> str:
+    """A refusal's file list: the first few names, or "none"."""
+    more = f" and {len(files) - 8} more" if len(files) > 8 else ""
+    return ", ".join(f"`{f}`" for f in files[:8]) + more or "none"
 
 
 class ApprovalMixin:
@@ -136,15 +170,20 @@ class ApprovalMixin:
         # later message about it (the click, a typed decision, the resume) matches.
         language = thread_language(self, thread_ts)
         ph = thread_approval_phrases(self, language=language)
-        _hash, scope_files = approval_scope.fingerprint(self.thread_worktree(thread_ts))
-        scope_line = approval_scope.describe(scope_files, ph)
-        if scope_line:
-            summary = f"{summary}\n{scope_line}"
+        call, summary = self._requested_call(thread_ts, requester, summary)
+        _hash, scope_files = self._read_scope(thread_ts)
+        scope_line = (ph.scope_unreadable if _hash is None
+                      else approval_scope.describe(scope_files, ph))
+        call_lines = approval_call.card_lines(call["tool"], call["args"], ph)
+        # The values are an agent's text: escaped, so none can render as a link or a mention.
+        shown = "\n".join(p for p in (summary, _escaped(call_lines), scope_line) if p)
+        summary = "\n".join(p for p in (summary, call_lines, scope_line) if p)
         for pending in self.state.get("pending_approvals", []):
             if (pending.get("thread_ts") == thread_ts
                     and pending.get("requester") == requester
                     and pending.get("request_summary", pending.get("summary")) == summary
                     and pending.get("scope_hash", _hash) == _hash
+                    and {k: pending.get(k, "") for k in call} == call
                     and pending.get("reply_channel", here) == (reply_channel or here)
                     and pending.get("reply_thread_ts", thread_ts) == (reply_thread_ts or thread_ts)
                     and pending.get("msg_ts")):
@@ -159,10 +198,10 @@ class ApprovalMixin:
         resp = await slack_call(self.web, "chat_postMessage",
             channel=here,
             thread_ts=thread_ts,
-            text=ph.request_fallback.format(mention=mention, name=req_name, summary=summary),
+            text=ph.request_fallback.format(mention=mention, name=req_name, summary=shown),
             blocks=[
                 # Headline, then the ask and the files it covers, then the decision.
-                *text_blocks(ph.request_block.format(mention=mention, name=req_name, summary=summary)),
+                *text_blocks(ph.request_block.format(mention=mention, name=req_name, summary=shown)),
                 {"type": "actions", "elements": [
                     {"type": "button", "style": "primary", "action_id": "world_approve",
                      "text": {"type": "plain_text", "text": ph.approve_button}, "value": value},
@@ -178,9 +217,11 @@ class ApprovalMixin:
             "msg_ts": resp.get("ts", ""),
             "thread_ts": thread_ts,
             "requester": requester,
+            **call,
             "summary": summary[:300],
             "request_summary": summary,
             "scope_hash": _hash,
+            "scope_files": scope_files[:50],
             "reply_channel": reply_channel or here,
             "reply_thread_ts": reply_thread_ts or thread_ts,
             "lang": language,
@@ -284,7 +325,11 @@ class ApprovalMixin:
         if approved:
             remaining = len(here) - 1
             tail = ph.approved_tail.format(n=remaining) if remaining else ""
-            note = f": {answered_summary[:120]}" if answered_summary else ""
+            # With two asks open for one tool, the first line alone may not tell them apart.
+            named = [answered_summary.partition("\n")[0][:120]]
+            if here[0].get("args"):
+                named.append(_escaped(f"`{clip(redact(one_line(here[0]['args'])), 200)}`"))
+            note = f": {' '.join(named)}" if answered_summary else ""
             await self.post(ph.approved_msg.format(who=author, note=note, tail=tail), thread_ts=thread_ts)
         else:
             tail = ph.rejected_tail.format(n=len(here)) if here else ""
@@ -316,6 +361,16 @@ class ApprovalMixin:
             self._refusal_cache = cache
         return cache
 
+    @property
+    def _gate_locks(self) -> dict:
+        """(thread_ts, tool) -> the lock its gated calls take, so that two calls at once
+        cannot both use one grant. Per-listener, like _refusals."""
+        locks = getattr(self, "_gate_lock_cache", None)
+        if locks is None:
+            locks = {}
+            self._gate_lock_cache = locks
+        return locks
+
     def thread_worktree(self, thread_ts: str) -> "Path | None":
         """The worktree this thread's agent writes in, from state["worktrees"].
 
@@ -328,87 +383,234 @@ class ApprovalMixin:
                 return Path(path)
         return None
 
+    def _read_scope(self, thread_ts: str) -> "tuple[str | None, list[str]]":
+        """approval_scope.fingerprint for this thread, with None as the hash when its
+        worktree could not be read. None is stored as it is: "" means nothing to pin."""
+        try:
+            return approval_scope.fingerprint(self.thread_worktree(thread_ts))
+        except approval_scope.ScopeUnreadableError as exc:
+            self.harness.log(f"approval scope of thread {thread_ts} could not be read: {exc}")
+            return None, []
+
     def _open_grant(self, thread_ts: str, by: str, ask: dict) -> None:
         """Write the grant for one approved ask. Every approval goes through here, by
         button, typed or relayed, on Slack and on Discord, so none can be left unpinned.
 
-        The files are pinned as they are when the DECISION arrives. Anything computed
-        earlier would miss edits made while the approver was reading. `scope_hash` is
-        always written, and "" means there was nothing to pin: the thread has no worktree,
-        or nothing in it had changed yet (thread_approved says what that allows)."""
-        scope_hash, scope_files = approval_scope.fingerprint(self.thread_worktree(thread_ts))
-        self.state.setdefault("approved_threads", {})[thread_ts] = {
+        The pin is the one taken when the card was posted, because the approver decided
+        on what the card showed. The gate compares it with the files as they are when the
+        tool runs, so an edit made while the approver was reading and one made after the
+        decision are caught by the same check.
+
+        A card that showed no files has nothing to compare later: work may be approved
+        first and written afterwards. So the files are read once more here, and any that
+        appeared before the decision make the grant unusable. `problem` is that reason; the
+        gate gives it to the agent and drops the grant."""
+        problem = ""
+        if ask.get("scope_hash") is None:
+            problem = (
+                "the harness could not read this thread's changed files when the approval card "
+                "was posted, so nothing shows which files that approval covers"
+            )
+        elif ask.get("scope_hash") == "":
+            current, files = self._read_scope(thread_ts)
+            if current is None:
+                problem = (
+                    "the harness could not read this thread's changed files when it was "
+                    "approved, so it cannot tell whether they match the approval card"
+                )
+            elif current:
+                problem = (
+                    "the approval card showed no changed files, and these were changed before "
+                    f"it was approved: {_file_names(files)}"
+                )
+        grant = {
             "by": by,
             "at": time.time(),
             "summary": ask.get("summary", "")[:300],
             "ask_msg_ts": ask.get("msg_ts", ""),
-            "scope_hash": scope_hash,
-            "scope_files": scope_files[:50],
+            "scope_hash": ask.get("scope_hash"),
+            "scope_files": ask.get("scope_files", []),
+            "problem": problem,
         }
+        if "args" in ask:
+            grant |= {"tool": ask["tool"], "args": ask["args"], "holder": ask.get("holder", "")}
+        self.state.setdefault("approved_threads", {})[thread_ts] = [
+            *thread_grants(self.state, thread_ts), grant]
 
-    def thread_approved(self, thread_ts: str) -> bool:
-        """Has the approver granted an approval that still covers what is about to run?
+    def _grant_problem(self, thread_ts: str, grant: dict) -> str:
+        """Why `grant` does not cover what is about to run, or "" when it does.
 
-        Two questions now, not one. A grant exists, AND the worktree it was granted
-        against still hashes the same. The second question is the whole point: the
-        approver said yes to a specific set of changed files, and if those changed
-        afterwards then what is about to run is not what was approved.
+        A grant with no `args` key, or whose request was stored without one, comes from a
+        version that did not record the call, and its card did not show one. It is refused,
+        however recent: nothing says what the approver agreed to, and asking again costs one
+        click.
 
-        A stale grant is DROPPED, not merely reported. Leaving it in place would let the
-        next call — after the files settle back or after another edit — find a grant the
-        approver never gave for that content. Re-asking costs one click; a silently
-        widened approval costs whatever the tool does.
-
-        Two kinds of grant carry no fingerprint, and they are treated differently:
-          `scope_hash` is ""  — there was nothing to pin when it was approved. It stands:
-              most gated tools (a ticket edit, a post) touch no file, and work that is
-              approved first and written afterwards has no files to compare yet.
-          no `scope_hash` key — stored by a version that did not pin typed and relayed
-              approvals. It stands only while the worktree has no changed files. With
-              changed files nobody can say whether they are the approved ones, so the
-              grant is dropped and the approver is asked once more.
+        `scope_hash` is "" when the card showed no changed files. That grant stands: most
+        gated tools (a ticket edit, a post) touch no file, and work that is approved first
+        and written afterwards has no files to compare yet.
         """
-        grant = self.state.get("approved_threads", {}).get(thread_ts)
-        if grant is None:
-            self._refusals.pop(thread_ts, None)
-            return False
-
+        if "args" not in grant:
+            return (
+                "the approved request was stored by an earlier version of this harness, which "
+                "did not record the call it was for"
+            )
+        if not grant["tool"]:
+            return "the approved request did not name a tool, so its approval opens none"
+        if grant.get("problem"):
+            return grant["problem"]
         approved_hash = grant.get("scope_hash")
         if approved_hash == "":
-            return True
-
-        current, _files = approval_scope.fingerprint(self.thread_worktree(thread_ts))
-        if current == (approved_hash or ""):
-            return True
-
-        self.state.get("approved_threads", {}).pop(thread_ts, None)
-        if approved_hash:
-            self._refusals[thread_ts] = (
-                "the approved files changed after the approval, so that grant no longer "
-                "covers what you are about to do"
+            return ""
+        current, files = self._read_scope(thread_ts)
+        if current is None:
+            return (
+                "the harness could not read this thread's changed files just now, so it cannot "
+                "tell whether they are still the approved ones, and that approval was dropped"
             )
-            why = "worktree changed after the grant"
+        if current == approved_hash:
+            return ""
+        return (
+            "the files changed after the approval card was posted, so that approval no longer "
+            f"covers them (on the card: {_file_names(grant.get('scope_files', []))}; "
+            f"changed now: {_file_names(files)})"
+        )
+
+    def thread_approved(self, thread_ts: str, tool: str, args: dict, persona: str) -> "dict | None":
+        """The grant that covers `persona` calling `tool` with `args` here and now, or None.
+
+        Four questions, not one. A grant exists in this thread, it is for THIS tool of this
+        persona, it was given for THIS input, AND the worktree still hashes the way it did
+        on the approval card. The approver said yes to one call over a specific set of
+        changed files; the same tool with another target is not what was approved.
+
+        A grant whose card warned that no input was recorded covers any input, with one
+        exception: a call that another open request is waiting on needs that request's own
+        decision.
+
+        A grant that can cover nothing any more is DROPPED, not merely reported. Leaving it
+        in place would let the next call — after the files settle back, or beside the new
+        approval the agent is told to ask for — find a grant the approver never gave for
+        that content. Re-asking costs one click; a silently widened approval costs whatever
+        the tool does. A grant for another tool or input is left alone: it is still good
+        for that call.
+        """
+        self._refusals.pop(thread_ts, None)
+        grants = thread_grants(self.state, thread_ts)
+        attempted = approval_call.canonical(args)
+        dropped: list[dict] = []
+        problems: list[str] = []
+        elsewhere: list[str] = []
+        covering = None
+        # An earlier version's grants first, to clear them out. Then the ones tied to an input:
+        # one that allows any input is spent only when needed.
+        for grant in sorted(grants, key=lambda g: ("args" in g, g.get("args") is None)):
+            holder = grant.get("holder", "")
+            if grant.get("tool") and (grant["tool"] != tool or holder not in ("", persona)):
+                whose = f" as {holder} holds it" if grant["tool"] == tool else ""
+                elsewhere.append(f"the approval on record is for `{grant['tool']}`{whose}, not for `{tool}`"
+                                 + (f" as {persona} holds it" if whose else ""))
+            elif grant.get("args") is not None and approval_call.canonical(grant["args"]) != attempted:
+                elsewhere.append(
+                    f"the approved call of `{tool}` had other input "
+                    f"({approval_call.differences(grant['args'], args)}). That approval is still "
+                    "good for the input that was approved, and does not cover this one")
+            elif problem := self._grant_problem(thread_ts, grant):
+                dropped.append(grant)
+                problems.append(problem)
+            elif grant["args"] is None and self._waits_for_its_own_request(thread_ts, tool, attempted, persona):
+                elsewhere.append("this exact call is waiting for a decision on its own approval request")
+            else:
+                covering = grant
+                break
+        if dropped:
+            self._keep_grants(thread_ts, [g for g in grants if not any(g is d for d in dropped)])
+            self.harness.log(f"approval for {tool} in thread {thread_ts} dropped: {'; '.join(problems)}")
+        if covering is None and (problems or elsewhere):
+            self._refusals[thread_ts] = problems[-1] if problems else "; ".join(dict.fromkeys(elsewhere[-3:]))
+        return covering
+
+    def _waits_for_its_own_request(self, thread_ts: str, tool: str, attempted: str, persona: str) -> bool:
+        return any(
+            ask.get("thread_ts") == thread_ts and ask.get("tool") == tool
+            and ask.get("holder", "") in ("", persona) and ask.get("args") is not None
+            and approval_call.canonical(ask["args"]) == attempted
+            for ask in self.state.get("pending_approvals", []))
+
+    def _keep_grants(self, thread_ts: str, grants: list[dict]) -> None:
+        if grants:
+            self.state["approved_threads"][thread_ts] = grants
         else:
-            self._refusals[thread_ts] = (
-                "that approval was stored without a record of the files it covers, so it "
-                "cannot be matched to the files changed now"
-            )
-            why = "stored by an older version without a file fingerprint"
-        self.harness.log(f"approval for thread {thread_ts} went stale ({why}) — re-asking is required")
+            self.state.get("approved_threads", {}).pop(thread_ts, None)
         self.save_state()
-        return False
 
     def last_refusal(self, thread_ts: str) -> str:
         """Why the most recent gate check on this thread said no. Consumed on read so a
         stale-grant explanation cannot outlive the refusal it describes."""
         return self._refusals.pop(thread_ts, "")
 
-    def consume_thread_approval(self, thread_ts: str) -> None:
-        """Spend the grant. Called only after a gated tool's underlying action
-        SUCCEEDS — a failed call leaves the grant intact so the agent can retry
-        without bothering the approver again."""
-        if self.state.get("approved_threads", {}).pop(thread_ts, None) is not None:
-            self.save_state()
+    def consume_thread_approval(self, thread_ts: str, grant: dict) -> None:
+        """Spend `grant`, the one thread_approved returned for the call. Called only after a
+        gated tool's underlying action SUCCEEDS — a failed call leaves the grant intact so
+        the agent can retry without bothering the approver again. Grants for the thread's
+        other approved requests stay."""
+        grants = thread_grants(self.state, thread_ts)
+        self._keep_grants(thread_ts, [g for g in grants if g is not grant])
+
+    def _gate_tools(self, persona, thread_ts: str, tools: list, label: str) -> list:
+        """`persona`'s write tools for one turn, each refusing until a request for that call
+        is approved in this thread. Shared by both channels. A refused call's input is kept
+        on the turn, for the request the turn may end with (_requested_call)."""
+        turn = _GatedTurn(thread_ts, persona.key, {t.name: t for t in tools})
+        _GATED_TURN.set(turn)
+        return [self._gate_tool(turn, t, label) for t in tools]
+
+    def _gate_tool(self, turn: "_GatedTurn", spec, label: str):
+        @tool(spec.name, spec.description, spec.input_schema)
+        async def _gated(args: dict) -> dict:
+            grant = None
+
+            def approved() -> bool:
+                nonlocal grant
+                grant = self.thread_approved(turn.thread_ts, spec.name, args, turn.persona)
+                if grant is None:
+                    turn.blocked.append((spec.name, approval_call.recorded(args)))
+                return grant is not None
+
+            lock = self._gate_locks.setdefault((turn.thread_ts, spec.name), asyncio.Lock())
+            async with lock:
+                return await make_approval_gated(
+                    spec, is_approved=approved, approver_label=label,
+                    consume=lambda: self.consume_thread_approval(turn.thread_ts, grant),
+                    refusal=lambda: self.last_refusal(turn.thread_ts),
+                ).handler(args)
+
+        return _gated
+
+    def _requested_call(self, thread_ts: str, requester: str, summary: str) -> "tuple[dict, str]":
+        """What a request's approval will cover, as the fields kept on the ask, and the
+        summary that names the tool.
+
+          tool    the tool (rules.name_requested_tool)
+          args    its input: the last call of it the gate blocked this turn. {} for a tool
+                  that takes none. None when nothing was recorded, which the card says.
+          holder  the persona it is for, when the requester holds the tool itself. "" for a
+                  teammate's tool: whoever holds it may run it.
+
+        A turn that held no gated tools (a relay turn) falls back to the persona's declared
+        list; a factory's tools are unknown until it is called."""
+        turn = _GATED_TURN.get()
+        if turn is not None and (turn.thread_ts, turn.persona) == (thread_ts, requester):
+            tools, blocked = turn.tools, turn.blocked
+        else:
+            persona = getattr(self.harness, "personas", {}).get(requester)
+            declared = getattr(persona, "mention_tools", None) or []
+            tools = {} if callable(declared) else {t.name: t for t in declared}
+            blocked = []
+        name, summary = name_requested_tool(summary, list(tools), [n for n, _ in blocked])
+        args = next((a for n, a in reversed(blocked) if n == name), None)
+        if args is None and name in tools and not json_schema(tools[name].input_schema)["properties"]:
+            args = {}
+        return {"tool": name, "args": args, "holder": requester if name in tools else ""}, summary
 
     async def ask_worktree_cleanup(self, thread_ts: str, path: str, branch: str) -> None:
         """Ask before destroying an idle worktree that still holds unmerged work.
@@ -736,8 +938,9 @@ class ApprovalMixin:
         )
 
         # The grant a gated write tool checks. One click authorizes one successful
-        # call (make_approval_gated consumes it); a denial leaves nothing behind and
-        # clears any stale grant, so an agent cannot bank an old approval.
+        # call, the one on the card (make_approval_gated consumes it); a denial
+        # leaves nothing behind and clears any stale grant, so an agent cannot bank an old
+        # approval.
         #
         # Keyed off the BUTTON MESSAGE's own thread, never off the button value.
         # Those coincide for an ordinary in-channel ask, but a relay ask carries the

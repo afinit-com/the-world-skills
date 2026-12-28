@@ -40,7 +40,7 @@ from ..process import task
 from ..process.spawn import run_agent_oneshot
 from ..process.state import pending_approvals_snippet, record_result_usage
 from ..runners.base import reports_tool_done
-from ..toolkit import make_approval_gated, make_handoff_tool, make_mention_tool
+from ..toolkit import make_handoff_tool, make_mention_tool
 from ..types import Agent, MentionTrigger, RunResult, message_language, voice_clause
 
 if TYPE_CHECKING:
@@ -518,7 +518,7 @@ class MentionMixin:
     async def _gated_write_tools(self, persona: "Persona", thread_ts: str) -> list:
         """Persona.mention_tools is the write-capable set by convention (Harness.
         mention_tools is read-only). Each one is wrapped so it refuses to fire until
-        the approver has clicked approve IN THIS THREAD, and spends that grant on
+        the approver has approved a request for it IN THIS THREAD, and spends that grant on
         success — the approval doctrine, enforced in the call path rather than only
         in RULES_TEMPLATE's prose.
 
@@ -547,16 +547,7 @@ class MentionMixin:
                     f"({exc!r}) — this turn gets no write tools"
                 )
                 return []
-        return [
-            make_approval_gated(
-                t,
-                is_approved=lambda: self.thread_approved(thread_ts),
-                consume=lambda: self.consume_thread_approval(thread_ts),
-                approver_label=label,
-                refusal=lambda: self.last_refusal(thread_ts),
-            )
-            for t in tools
-        ]
+        return self._gate_tools(persona, thread_ts, tools, label)
 
     async def _thread_tools(self, persona: "Persona", thread_ts: str) -> list:
         """Persona.thread_tools — the ungated sibling of _gated_write_tools.

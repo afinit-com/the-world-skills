@@ -22,6 +22,7 @@ mode this whole kit exists to avoid.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -31,24 +32,34 @@ MAX_LISTED = 8
 GIT_TIMEOUT_S = 30
 
 
+class ScopeUnreadableError(RuntimeError):
+    """The thread has a worktree, and its changed files could not be listed. Never read
+    this as "nothing changed": an approval would then cover files nobody compared."""
+
+
 def changed_files(worktree: Path) -> list[str]:
     """Paths git reports as changed in `worktree`, relative to it. Untracked included —
     a brand-new migration file is exactly the kind of thing being approved.
 
-    Empty on any failure (not a repo, git missing, timeout). The caller reads an empty
-    scope as "nothing to pin", which leaves behavior exactly as it was before this
-    module existed rather than blocking work on a git hiccup.
+    Raises ScopeUnreadableError on any failure (not a repo, git missing, timeout), so an
+    empty list always means git looked and found nothing changed.
     """
+    # Without the ceiling, a worktree whose own .git is broken is answered by whatever
+    # repository encloses it, which usually ignores the worktree and reports it clean.
+    env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(Path(worktree).resolve().parent)}
     try:
         done = subprocess.run(
             ["git", "-C", str(worktree), "status", "--porcelain=v1", "-z",
              "--untracked-files=all"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT_S, check=False,
+            env=env,
         )
-    except (OSError, subprocess.SubprocessError):
-        return []
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ScopeUnreadableError(f"git status could not run in {worktree}: {exc}") from exc
     if done.returncode != 0:
-        return []
+        raise ScopeUnreadableError(
+            f"git status failed in {worktree} (exit {done.returncode}): {done.stderr.strip()[:200]}"
+        )
 
     out: list[str] = []
     fields = [f for f in done.stdout.split("\0") if f]
@@ -69,9 +80,14 @@ def changed_files(worktree: Path) -> list[str]:
 
 
 def fingerprint(worktree: Path | None) -> tuple[str, list[str]]:
-    """(scope_hash, changed paths). ("", []) when there is nothing to pin."""
-    if worktree is None or not Path(worktree).is_dir():
+    """(scope_hash, changed paths). ("", []) when there is nothing to pin: the thread has
+    no worktree, or git found nothing changed in it. Raises ScopeUnreadableError when the
+    thread has a worktree that cannot be read, its folder being gone included (the hourly
+    sweep then drops the entry, and the thread counts as having no worktree again)."""
+    if worktree is None:
         return "", []
+    if not Path(worktree).is_dir():
+        raise ScopeUnreadableError(f"the worktree folder {worktree} is missing")
     files = changed_files(Path(worktree))
     if not files:
         return "", []
