@@ -909,6 +909,23 @@ class SlackConfig:
     # Opt in to human plaintext in the dedicated channel only. Relay channels
     # still require a mention, and bot messages retain the existing hop rules.
     respond_to_channel_messages: bool = False
+    # Opt in to a judge for follow-ups in the dedicated channel. Off, every human message
+    # in a thread the harness is part of gets a full reply, two people talking to each
+    # other included. On, such a message is:
+    #   - answered as before when it @-mentions one of our identities;
+    #   - ignored when it @-mentions only someone else, without a model call;
+    #   - otherwise read by a small tool-less model call (world/slack/followup.py) that
+    #     says reply or silent. Silent leaves nothing in Slack, only a line in the log.
+    #     An error, a timeout or an unclear verdict is silent too.
+    # It decides about threads already tracked and nothing else, so it combines with
+    # respond_to_channel_messages: that one still opens a thread for a plain message, and
+    # this one then decides about the messages that follow in it. Approvals, bots, and
+    # guest and relay channels never reach the judge. Neither does a harness that hands
+    # people to the face (escalate_human_mentions): the face decides there.
+    judge_thread_followups: bool = False
+    # The judge's model, like Harness.mention_model. The Codex runner has no "haiku" and
+    # uses its own configured model unless a Codex model is named here.
+    followup_judge_model: str = "haiku"
     # A trusted DRIVER bot: the name of an env var holding one bot's Slack user ID.
     # When that bot @-mentions one of this harness's identities in the home channel,
     # the mention is answered as a person's would be: same turn, same tools, same
