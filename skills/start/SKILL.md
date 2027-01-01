@@ -46,6 +46,20 @@ place follows from where the user ran you:
 Put the harness inside the project only when the user asks for that. A harness that is
 already there (resuming) stays where it is.
 
+## The guide
+
+Setup plays like a game. A guide NPC, the kit's own character, greets the user in one
+short line and asks the setup questions, one step at a time. It has no ties to any
+published work and is not a persona in the harness. Once the world is settled, the main
+persona takes over the asking in the voice being drafted for it.
+
+Ask any question with a closed set of answers through the host's question tool
+(`AskUserQuestion` in Claude Code), two to four choices, with a free-text way out for
+anything else. A preview pane may show an ASCII portrait or a sample message. Where the
+host has no such tool, write the same choices as a numbered list. A question whose answer
+is a path or a free description stays plain text. The flavor stops at the questions:
+install failures, verification results, and what is still unverified are reported plainly.
+
 ## The first question
 
 Unless you are resuming, open with one question, in the user's language: ask for the path
@@ -93,19 +107,41 @@ settles the project too. If you found no history, say so and say the proposals c
 the project alone. If nothing fits, ask the user to describe one thing they did by hand
 this week, and build the job sentence from that.
 
-Once both are settled, ask which world the cast lives in (세계관), before you name a
-character, split the job into roles, or write `WORLD.md`. The world is the user's to
-choose, not a detail you fill in for them. Offer two or three original worlds that the
-project calls to mind: a genre or a setting, such as a pirate crew, a mission-control room,
-or a neighborhood post office. Never name a published work, its characters, or a pun on one
-(a kit called "The World" does not make JoJo a proposal). The kit must not be the one to
-put someone else's work on the table. Then invite theirs, and mean it: a favorite anime,
-game, or novel world is just as good and often more fun, and so is one they make up. Once
-the user picks a published work, follow it. A portrait still gets its own design rather
-than a copy of an official character, and if the harness or its images will be shared
-outside the team, say in one line that the work's rights belong to its owner. Don't
-propose a cast in the same message. A missing prerequisite such as Python or `uv` can be
-reported alongside the question, but it doesn't replace the question.
+Once both are settled, ask for the user's favorite character (최애캐), before you name a
+character, split the job into roles, or write `WORLD.md`. Don't ask which world they want:
+the world unfolds from the character, and the character is the user's to choose, not a
+detail you fill in for them. For a Korean-speaking user, ask in exactly these words:
+
+> 최애캐가 누구예요? 게임, 애니, 소설, 영화 속 캐릭터면 다 좋아요. 그 캐릭터를 중심으로 세계를 펼쳐드릴게요!
+
+Give it the choices `직접 입력할게요` and `아직 없어요, 추천해 주세요`; a name typed into the
+free-text answer is the answer. Skip the question when the request already named a
+character; the rules below still apply to that character. If it named a world instead, use
+that world, and ask only who in it the user wants at the center.
+
+- **A character from a published work.** Name the work back in one line so a mix-up shows.
+  If you don't know the character well, ask what the user loves about them rather than
+  invent lore.
+- **A character the user made up.** Ask for one line about them, and use it as given.
+- **A real person.** Don't make a persona of them. Ask for a fictional favorite, or take
+  the qualities the user admires and build an original character from those.
+- **No favorite.** Offer two or three original worlds that the project calls to mind: a
+  genre or a setting, such as a pirate crew, a mission-control room, or a neighborhood post
+  office. Once they pick one, the main persona is an original character from it.
+
+Never propose a published work, its characters, or a pun on one yourself, in any of these
+cases (a kit called "The World" does not make JoJo a proposal). The kit must not be the
+one to put someone else's work on the table; only the user can.
+
+Then unfold the world: offer two or three ways the favorite's world meets this job, each
+in a sentence or two of what daily life looks like there. One may keep the original
+setting; another may move the character into the project's own domain. The favorite is the
+main persona, the one the user talks to, unless the user says otherwise; the others come
+from that world. If the work is published, a portrait still gets its own design rather than
+a copy of the official art, and if the harness or its images will be shared outside the
+team, say in one line that the work's rights belong to its owner. Don't propose a cast in
+the same message. A missing prerequisite such as Python or `uv` can be reported alongside
+the question, but it doesn't replace the question.
 
 ## What must hold
 

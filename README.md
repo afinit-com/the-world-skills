@@ -72,10 +72,11 @@ npx skills add -g afinit-com/the-world-skills
 
 In Codex it is `$the-world:start …` (`$start` when installed with `npx skills`). The bot gets its own folder next to the project
 (`~/code/my-app` → `~/code/my-app-world`); started from an empty folder, it lives there
-instead and you name the project in the sentence. The agent asks which world the characters
-live in, unless you said it already ("as a pirate crew", or your favorite anime's world),
-and shows each character's way of talking for your OK. Then it builds the bot, checks it
-locally, and tells you what it made.
+instead and you name the project in the sentence. A guide asks who your favorite character
+is, unless you said it already, and unfolds the world around them. If you named a world
+instead ("as a pirate crew"), it asks who in it should be at the center. It shows each
+character's way of talking for your OK, then builds the bot, checks it locally, and tells
+you what it made.
 
 **3. Talk to it in Slack** (optional): say "connect Slack". The agent asks which channel
 and who approves, creates the Slack app for you, and you say hello to the bot once in the
